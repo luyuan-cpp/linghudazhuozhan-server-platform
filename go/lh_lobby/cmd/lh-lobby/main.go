@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/luyuan-cpp/linghudazhuozhan-server-platform/go/lh_lobby/internal/lobby"
 )
@@ -54,7 +55,13 @@ func main() {
 		log.Fatalf("[lh-lobby] init failed: %v", err)
 	}
 	log.Printf("[lh-lobby] listening on %s (env=%s, battle=%s)", addr, env, battleInternal)
-	if err := http.ListenAndServe(addr, svc.Handler()); err != nil {
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           svc.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := httpSrv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

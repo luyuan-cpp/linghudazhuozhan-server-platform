@@ -103,6 +103,23 @@ type TravelPassDef struct {
 	Tiers        []PassTier `json:"tiers"`
 }
 
+type SeasonDef struct {
+	SeasonID   string `json:"season_id"`
+	CycleOrder int    `json:"cycle_order"`
+	Name       string `json:"name"`
+	ThemeAffix string `json:"theme_affix"`
+	BadgeID    string `json:"badge_id"`
+	BadgeName  string `json:"badge_name"`
+	MaxPoints  int    `json:"max_points"`
+}
+
+type WorkshopTileSkinDef struct {
+	ItemID    string `json:"item_id"`
+	ThemeKey  string `json:"theme_key"`
+	Name      string `json:"name"`
+	PriceJade int    `json:"price_jade"`
+}
+
 type Catalog struct {
 	Redlines           Redlines               `json:"redlines"`
 	Heroes             []HeroDef              `json:"heroes"`
@@ -112,6 +129,7 @@ type Catalog struct {
 	Bundles            []BundleDef            `json:"bundles"`
 	ChoiceBoxes        []ChoiceBoxDef         `json:"choice_boxes"`
 	ExpeditionChapters []ExpeditionChapterDef `json:"expedition_chapters"`
+	Seasons            []SeasonDef            `json:"seasons"`
 	TravelPass         []TravelPassDef        `json:"travel_pass"`
 }
 
@@ -150,27 +168,28 @@ func DefaultCatalog() Catalog {
 			{ItemID: "dlc_spring_expedition_pack", Name: "招财秘境扩展包 DLC", Category: "pc_console_dlc", Tier: "pc_console_dlc", AssetKey: "ui/spring-festival-v6/lobby_room_bg_spring.png", PriceJade: 400, CombatBonus: 0, IsGacha: false, HostSharedDLC: true, Giftable: true},
 			{ItemID: "bubble_1189", Name: "春雷灯笼糖泡", Category: "bubble_skin", Tier: "all_platform_cosmetic", AssetKey: "effects/bubbles/skins/1189/00.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
 			{ItemID: "bubble_1445", Name: "金龙贺岁糖泡", Category: "bubble_skin", Tier: "all_platform_cosmetic", AssetKey: "effects/bubbles/skins/1445/00.png", PriceJade: 150, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
-			{ItemID: "outfit_guan_yu_vermilion", Name: "关羽·朱绢暖金", Category: "wardrobe", Tier: "all_platform_cosmetic", HeroID: "guan_yu", AssetKey: "ui/spring-wardrobe-portraits-v1/guan-yu-vermilion.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
-			{ItemID: "outfit_guan_yu_indigo", Name: "关羽·靛绢银边", Category: "wardrobe", Tier: "all_platform_cosmetic", HeroID: "guan_yu", AssetKey: "ui/spring-wardrobe-portraits-v1/guan-yu-indigo.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
-			{ItemID: "outfit_lin_chong_vermilion", Name: "林冲·朱绢暖金", Category: "wardrobe", Tier: "all_platform_cosmetic", HeroID: "lin_chong", AssetKey: "ui/spring-wardrobe-portraits-v1/lin-chong-vermilion.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
-			{ItemID: "outfit_sun_wukong_vermilion", Name: "孙悟空·朱绢暖金", Category: "wardrobe", Tier: "all_platform_cosmetic", HeroID: "sun_wukong", AssetKey: "ui/spring-wardrobe-portraits-v1/sun-wukong-vermilion.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
-			{ItemID: "outfit_zhao_yun_indigo", Name: "赵云·靛绢银边", Category: "wardrobe", Tier: "all_platform_cosmetic", HeroID: "zhao_yun", AssetKey: "ui/spring-wardrobe-portraits-v1/zhao-yun-indigo.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
+			{ItemID: "outfit_guan_yu_vermilion", Name: "关羽·朱绢暖金", Category: "wardrobe", Tier: "all_platform_cosmetic", HeroID: "guan_yu", AssetKey: "ui/spring-wardrobe-portraits-v1/guan-yu/sunset.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
+			{ItemID: "outfit_guan_yu_indigo", Name: "关羽·靛绢银边", Category: "wardrobe", Tier: "all_platform_cosmetic", HeroID: "guan_yu", AssetKey: "ui/spring-wardrobe-portraits-v1/guan-yu/moon.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
+			{ItemID: "outfit_lin_chong_vermilion", Name: "林冲·朱绢暖金", Category: "wardrobe", Tier: "all_platform_cosmetic", HeroID: "lin_chong", AssetKey: "ui/spring-wardrobe-portraits-v1/lin-chong/sunset.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
+			{ItemID: "outfit_sun_wukong_vermilion", Name: "孙悟空·朱绢暖金", Category: "wardrobe", Tier: "all_platform_cosmetic", HeroID: "sun_wukong", AssetKey: "ui/spring-wardrobe-portraits-v1/sun-wukong/sunset.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
+			{ItemID: "outfit_zhao_yun_indigo", Name: "赵云·靛绢银边", Category: "wardrobe", Tier: "all_platform_cosmetic", HeroID: "zhao_yun", AssetKey: "ui/spring-wardrobe-portraits-v1/zhao-yun/moon.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
 			{ItemID: "resonance_spring_wealth_hall", Name: "招财聚宝道场主题", Category: "room_resonance", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-festival-v6/login_bg_spring.png", PriceJade: 180, CombatBonus: 0, IsGacha: false, TeamSharedVisual: true, Giftable: true, TrialEligible: true},
 			{ItemID: "banner_golden_ingot", Name: "金元宝入场战旗", Category: "entrance_banner", Tier: "all_platform_cosmetic", AssetKey: "ui/title-plaque.png", PriceJade: 90, CombatBonus: 0, IsGacha: false, Giftable: true},
 			{ItemID: "mvp_dragon_lantern", Name: "盘龙铜灯结算动作", Category: "mvp_emote", Tier: "all_platform_cosmetic", AssetKey: "creatures/spring-festival-boss-arrival-v1/arrival-01.png", PriceJade: 100, CombatBonus: 0, IsGacha: false, Giftable: true},
 			{ItemID: "frame_fu_window", Name: "福字窗花头像框", Category: "avatar_frame", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-festival-v6/seat_card_spring.png", PriceJade: 60, CombatBonus: 0, IsGacha: false, Giftable: true},
 			{ItemID: "emote_pack_wealth", Name: "招财纳福联机表情包", Category: "emote_pack", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-mode-badges-v1/classic.png", PriceJade: 60, CombatBonus: 0, IsGacha: false, Giftable: true},
-			{ItemID: "companion_jade_panda", Name: "玉掌竹熊（0数值双阶段灵伴）", Category: "companion", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-mode-badges-v1/coop.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
+			{ItemID: "companion_jade_panda", Name: "玉掌竹熊（0数值双阶段灵伴）", Category: "companion", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-mode-badges-v1/adventure.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
 			{ItemID: "companion_cloud_alpaca", Name: "云绒羊驼（0数值双阶段灵伴）", Category: "companion", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-mode-badges-v1/bun.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
 			{ItemID: "mount_golden_pumpkin_cart", Name: "金南瓜福车（局内道具变身座驾）", Category: "mount_skin", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-mode-badges-v1/soccer.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
-			{ItemID: "mount_jade_spring_basin", Name: "涌泉玉盆（局内道具变身座驾）", Category: "mount_skin", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-mode-badges-v1/box.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
-			{ItemID: "dye_vermilion_gold", Name: "织锦朱砂金染色卡", Category: "dye_palette", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-wardrobe-portraits-v1/guan-yu-vermilion.png", PriceJade: 60, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
-			{ItemID: "dye_celadon_frost", Name: "天青月白染色卡", Category: "dye_palette", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-wardrobe-portraits-v1/zhao-yun-indigo.png", PriceJade: 60, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
+			{ItemID: "mount_jade_spring_basin", Name: "涌泉玉盆（局内道具变身座驾）", Category: "mount_skin", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-mode-badges-v1/push.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
+			{ItemID: "dye_vermilion_gold", Name: "织锦朱砂金染色卡", Category: "dye_palette", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-wardrobe-portraits-v1/guan-yu/sunset.png", PriceJade: 60, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
+			{ItemID: "dye_celadon_frost", Name: "天青月白染色卡", Category: "dye_palette", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-wardrobe-portraits-v1/zhao-yun/moon.png", PriceJade: 60, CombatBonus: 0, IsGacha: false, Giftable: true, TrialEligible: true},
 			{ItemID: "pact_sworn_bond", Name: "同心搭子/金兰契约帖（1人买双人用）", Category: "social_pact", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-room-team-choice-v1/red-vermilion-bird.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true},
 			{ItemID: "party_host_pass_30d", Name: "派对房主轻享卡（30天·双词缀房+周3次试穿）", Category: "party_pass", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-festival-v6/primary_btn_spring.png", PriceJade: 180, CombatBonus: 0, IsGacha: false, PassDays: 30},
 			{ItemID: "party_host_pass_90d", Name: "派对房主季享卡（90天·双词缀房+周3次试穿）", Category: "party_pass", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-festival-v6/primary_btn_spring.png", PriceJade: 480, CombatBonus: 0, IsGacha: false, PassDays: 90},
-			{ItemID: "item_celebration_firework", Name: "全房同乐庆功烟花（全房沾喜气领外观币）", Category: "celebration_consumable", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-result-crest-motion-v1/victory-preview.apng", PriceJade: 20, CombatBonus: 0, IsGacha: false, Consumable: true},
+			{ItemID: "item_celebration_firework", Name: "全房同乐庆功烟花（全房沾喜气领外观币）", Category: "celebration_consumable", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-festival-v1/ornaments/lantern.png", PriceJade: 20, CombatBonus: 0, IsGacha: false, Consumable: true},
 			{ItemID: "item_golden_duel_scroll", Name: "朱金公开战帖（金色横幅公开围观·0对赌）", Category: "duel_scroll", Tier: "all_platform_cosmetic", AssetKey: "ui/title-plaque.png", PriceJade: 20, CombatBonus: 0, IsGacha: false, Consumable: true},
+			{ItemID: "workshop_tile_wealth_temple", Name: "招财庙会工坊地砖皮肤包（0数值残局装饰）", Category: "workshop_tile", Tier: "all_platform_cosmetic", AssetKey: "ui/spring-festival-v1/courtyard/master-v1.png", PriceJade: 120, CombatBonus: 0, IsGacha: false, Giftable: true},
 			{ItemID: "tea_for_dev_badge", Name: "请作者喝杯热茶（纯纪念徽章）", Category: "supporter_badge", Tier: "all_platform_cosmetic", AssetKey: "ui/paper-card.png", PriceJade: 60, CombatBonus: 0, IsGacha: false},
 		},
 		Bundles: []BundleDef{
@@ -205,6 +224,14 @@ func DefaultCatalog() Catalog {
 			{ChapterID: "ch1_dragon_lantern", Name: "第一章·盘龙灯会", BossName: "盘龙铜灯兽", FreeAccess: true, HostSharedDLC: false},
 			{ChapterID: "ch2_clockwork_kiln", Name: "第二章·机关古窑（房主买全房玩）", BossName: "机关炉魁", FreeAccess: false, RequiredDLCItemID: "dlc_spring_expedition_pack", HostSharedDLC: true},
 			{ChapterID: "ch3_jade_bay_palace", Name: "第三章·海湾水宫（房主买全房玩）", BossName: "潮玉龙君", FreeAccess: false, RequiredDLCItemID: "dlc_spring_expedition_pack", HostSharedDLC: true},
+		},
+		Seasons: []SeasonDef{
+			{SeasonID: "s1_spring_wealth", CycleOrder: 1, Name: "第一季·招财新春", ThemeAffix: "treasure_drop", BadgeID: "badge_s1_spring_wealth", BadgeName: "招财初启印", MaxPoints: 12},
+			{SeasonID: "s2_clockwork_kiln", CycleOrder: 2, Name: "第二季·机关古窑", ThemeAffix: "chain_fire", BadgeID: "badge_s2_clockwork_kiln", BadgeName: "炉火连爆印", MaxPoints: 12},
+			{SeasonID: "s3_jade_bay", CycleOrder: 3, Name: "第三季·海湾踏浪", ThemeAffix: "speed_festival", BadgeID: "badge_s3_jade_bay", BadgeName: "碧浪疾行印", MaxPoints: 12},
+			{SeasonID: "s4_bun_carnival", CycleOrder: 4, Name: "第四季·抢包狂欢", ThemeAffix: "speed_festival", BadgeID: "badge_s4_bun_carnival", BadgeName: "灵包妙手印", MaxPoints: 12},
+			{SeasonID: "s5_box_master", CycleOrder: 5, Name: "第五季·推箱奇谋", ThemeAffix: "standard", BadgeID: "badge_s5_box_master", BadgeName: "巧推镇岳印", MaxPoints: 12},
+			{SeasonID: "s6_soccer_blaze", CycleOrder: 6, Name: "第六季·踢泡焰火", ThemeAffix: "chain_fire", BadgeID: "badge_s6_soccer_blaze", BadgeName: "焰足飞泡印", MaxPoints: 12},
 		},
 		TravelPass: []TravelPassDef{
 			{
@@ -310,6 +337,15 @@ func (c Catalog) Validate() error {
 	}
 	if len(c.ExpeditionChapters) > 0 && freeChapters == 0 {
 		return fmt.Errorf("expedition chapters must include at least one free starter chapter")
+	}
+	if len(c.Seasons) > 0 {
+		seenS := make(map[string]bool, len(c.Seasons))
+		for _, sd := range c.Seasons {
+			if sd.SeasonID == "" || sd.BadgeID == "" || sd.MaxPoints <= 0 || seenS[sd.SeasonID] {
+				return fmt.Errorf("invalid or duplicate season %+v", sd)
+			}
+			seenS[sd.SeasonID] = true
+		}
 	}
 	seenPass := make(map[string]bool, len(c.TravelPass))
 	for _, tp := range c.TravelPass {

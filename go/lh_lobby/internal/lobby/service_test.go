@@ -371,3 +371,300 @@ func TestExtendedFairPlayBookshelfTrialOOTDPactFireworkAndDualAffix(t *testing.T
 		t.Fatalf("expected companion_jade_panda to reach stage 2 (adult) after 3 matches, got %+v", svc.users["u_host"].CompanionProgresses)
 	}
 }
+
+func TestSeasonRetroCupShowcaseAndSelfVerifiedWorkshop(t *testing.T) {
+	secret := "test-strong-secret-key-at-least-24-chars"
+	stateFile := filepath.Join(t.TempDir(), "lh_comm_state.json")
+	mockBattle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer mockBattle.Close()
+
+	svc, err := NewService(Config{
+		SharedSecret:      secret,
+		BattleInternalURL: mockBattle.URL,
+		BattlePublicWSURL: "ws://127.0.0.1:19500",
+		PublicSelfURL:     "http://127.0.0.1:19480",
+		StateFile:         stateFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := svc.Handler()
+
+	login := func(uid string) string {
+		body, _ := json.Marshal(map[string]string{"user_id": uid, "nickname": uid, "platform": "pc_steam"})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var out struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.Token
+	}
+	postAuth := func(path, tok string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	tokAuthor := login("u_author")
+	tokChallenger := login("u_challenger")
+
+	// 1) Season retro badge overflow (12 current + 12 retro = unlocks both badges, zero FOMO)
+	if rec := postAuth("/api/v1/season/retro_target", tokAuthor, map[string]any{"season_id": "s2_clockwork_kiln"}); rec.Code != http.StatusOK {
+		t.Fatalf("set retro target failed: %d %s", rec.Code, rec.Body.String())
+	}
+	for i := 0; i < 12; i++ {
+		body, _ := json.Marshal(SettlementPayload{
+			RoomID:  "rm_season_" + string(rune('a'+i)),
+			Mode:    "classic_pvp",
+			Players: []SettlementPlayer{{UserID: "u_author", Won: true, PassXP: 50, CoinsEarned: 20}},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/internal/settlement", bytes.NewReader(body))
+		req.Header.Set("X-LH-Signature", signBytes(secret, body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("season settlement %d failed", i)
+		}
+	}
+	if !hasString(svc.users["u_author"].UnlockedBadges, "badge_s1_spring_wealth") ||
+		!hasString(svc.users["u_author"].UnlockedBadges, "badge_s2_clockwork_kiln") {
+		t.Fatalf("expected both active and retro season badges unlocked, got %+v", svc.users["u_author"].UnlockedBadges)
+	}
+
+	// 2) Cup 0-stake free prediction & Champion OOTD Showcase registration
+	recPred := postAuth("/api/v1/cup/predict", tokChallenger, map[string]any{"match_id": "cup_semi_1", "picked_team": "赤兔青龙队"})
+	if recPred.Code != http.StatusOK || !bytes.Contains(recPred.Body.Bytes(), []byte(`"gambling":false`)) {
+		t.Fatalf("cup free predict failed: %d %s", recPred.Code, recPred.Body.String())
+	}
+	if rec := postAuth("/api/v1/cup/showcase_register", tokAuthor, map[string]any{"tagline": "道场擂主欢迎抄穿搭"}); rec.Code != http.StatusOK {
+		t.Fatalf("showcase register failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3) UGC Workshop: unowned tile theme blocked (403) -> buy theme -> save draft -> non-author blocked -> author self-verifies -> published -> challenger clears & likes
+	if rec := postAuth("/api/v1/workshop/save", tokAuthor, map[string]any{
+		"title": "机关双爆", "tile_theme": "workshop_tile_wealth_temple", "crates": []GridCoord{{X: 3, Y: 3}},
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unowned workshop tile theme, got %d", rec.Code)
+	}
+	if rec := postAuth("/api/v1/shop/purchase", tokAuthor, map[string]any{"receipt_id": "rc_tile_1", "item_id": "workshop_tile_wealth_temple"}); rec.Code != http.StatusOK {
+		t.Fatalf("buy workshop tile theme failed: %d", rec.Code)
+	}
+	recSave := postAuth("/api/v1/workshop/save", tokAuthor, map[string]any{
+		"title": "招财一泡破阵", "hint": "拐角放泡", "tile_theme": "workshop_tile_wealth_temple", "bubble_limit": 3,
+		"crates": []GridCoord{{X: 3, Y: 1}, {X: 3, Y: 3}}, "walls": []GridCoord{{X: 4, Y: 2}},
+	})
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("workshop save failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+	var saved struct {
+		Puzzle WorkshopPuzzle `json:"puzzle"`
+	}
+	_ = json.Unmarshal(recSave.Body.Bytes(), &saved)
+	if saved.Puzzle.Status != "draft" {
+		t.Fatalf("new puzzle must start in draft status")
+	}
+	if rec := postAuth("/api/v1/workshop/play", tokChallenger, map[string]any{"puzzle_id": saved.Puzzle.PuzzleID}); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-author must not play unverified draft puzzle, got %d", rec.Code)
+	}
+	// Author starts self-verify match and wins -> puzzle auto-publishes
+	if rec := postAuth("/api/v1/workshop/play", tokAuthor, map[string]any{"puzzle_id": saved.Puzzle.PuzzleID, "is_author_verify": true}); rec.Code != http.StatusOK {
+		t.Fatalf("author verify start failed: %d %s", rec.Code, rec.Body.String())
+	}
+	verSet, _ := json.Marshal(SettlementPayload{
+		RoomID: "rm_ver_1", Mode: "workshop_puzzle", PuzzleID: saved.Puzzle.PuzzleID, PuzzleSpecRev: 1, IsAuthorVerify: true,
+		Players: []SettlementPlayer{{UserID: "u_author", Won: true}},
+	})
+	reqV := httptest.NewRequest(http.MethodPost, "/internal/settlement", bytes.NewReader(verSet))
+	reqV.Header.Set("X-LH-Signature", signBytes(secret, verSet))
+	h.ServeHTTP(httptest.NewRecorder(), reqV)
+	if svc.puzzles[saved.Puzzle.PuzzleID].Status != "published" {
+		t.Fatalf("expected puzzle published after author verify settlement")
+	}
+	// Challenger cannot like before clearing; after clearing, like succeeds (and author cannot self-like)
+	if rec := postAuth("/api/v1/workshop/like", tokChallenger, map[string]any{"puzzle_id": saved.Puzzle.PuzzleID}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 liking uncleared puzzle, got %d", rec.Code)
+	}
+	chalSet, _ := json.Marshal(SettlementPayload{
+		RoomID: "rm_chal_1", Mode: "workshop_puzzle", PuzzleID: saved.Puzzle.PuzzleID, PuzzleSpecRev: 1,
+		Players: []SettlementPlayer{{UserID: "u_challenger", Won: true}},
+	})
+	reqC := httptest.NewRequest(http.MethodPost, "/internal/settlement", bytes.NewReader(chalSet))
+	reqC.Header.Set("X-LH-Signature", signBytes(secret, chalSet))
+	h.ServeHTTP(httptest.NewRecorder(), reqC)
+	if rec := postAuth("/api/v1/workshop/like", tokChallenger, map[string]any{"puzzle_id": saved.Puzzle.PuzzleID}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 liking cleared puzzle, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := postAuth("/api/v1/workshop/like", tokAuthor, map[string]any{"puzzle_id": saved.Puzzle.PuzzleID}); rec.Code != http.StatusForbidden {
+		t.Fatalf("author must not self-like puzzle, got %d", rec.Code)
+	}
+	// Editing published puzzle MUST demote back to draft!
+	recEdit := postAuth("/api/v1/workshop/save", tokAuthor, map[string]any{
+		"puzzle_id": saved.Puzzle.PuzzleID, "title": "修改版招财破阵", "crates": []GridCoord{{X: 5, Y: 5}},
+	})
+	if recEdit.Code != http.StatusOK || svc.puzzles[saved.Puzzle.PuzzleID].Status != "draft" || svc.puzzles[saved.Puzzle.PuzzleID].SpecRevision != 2 {
+		t.Fatalf("editing published puzzle must reset to draft and bump revision: %+v", svc.puzzles[saved.Puzzle.PuzzleID])
+	}
+}
+
+func TestSecuritySessionTTLFireworkGuardsAndRoomValidation(t *testing.T) {
+	svc, err := NewService(Config{
+		SharedSecret: "test-strong-secret-key-at-least-24-chars",
+		StateFile:    filepath.Join(t.TempDir(), "sec_state.json"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := svc.Handler()
+
+	login := func(uid, nick string) string {
+		body, _ := json.Marshal(map[string]string{"user_id": uid, "nickname": nick, "platform": "pc_steam"})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login failed: %d", rec.Code)
+		}
+		var out struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.Token
+	}
+	postAuth := func(path, tok string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	tokA := login("u_sec_a", "超长道号测试一二三四五六七八九十甲乙丙丁戊己庚辛壬癸超过二十四字")
+	tokOutsider := login("u_sec_out", "路人甲")
+	if len([]rune(svc.users["u_sec_a"].Nickname)) != 24 {
+		t.Fatalf("expected nickname truncated to 24 runes, got %q", svc.users["u_sec_a"].Nickname)
+	}
+
+	// Invalid mode / affix must return 400
+	if rec := postAuth("/api/v1/rooms/create", tokA, map[string]any{"mode": "hacked_mode"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid mode, got %d", rec.Code)
+	}
+	if rec := postAuth("/api/v1/rooms/create", tokA, map[string]any{"mode": "classic_pvp", "affix": "god_mode"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid affix, got %d", rec.Code)
+	}
+
+	recRoom := postAuth("/api/v1/rooms/create", tokA, map[string]any{"mode": "classic_pvp", "affix": "standard"})
+	var created struct {
+		Room LobbyRoom `json:"room"`
+	}
+	_ = json.Unmarshal(recRoom.Body.Bytes(), &created)
+
+	// Non-member cannot fire room fireworks (403)
+	svc.users["u_sec_out"].FireworkStock = 3
+	if rec := postAuth("/api/v1/rooms/firework", tokOutsider, map[string]any{"room_id": created.Room.RoomID}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on outsider firework cast, got %d", rec.Code)
+	}
+
+	// Per-room firework cap (5) -> 6th returns 429
+	svc.users["u_sec_a"].FireworkStock = 10
+	for i := 0; i < maxFireworksPerRoom; i++ {
+		if rec := postAuth("/api/v1/rooms/firework", tokA, map[string]any{"room_id": created.Room.RoomID}); rec.Code != http.StatusOK {
+			t.Fatalf("firework %d failed: %d %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := postAuth("/api/v1/rooms/firework", tokA, map[string]any{"room_id": created.Room.RoomID}); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after room firework cap, got %d", rec.Code)
+	}
+
+	// Expired session token must be rejected with 401 and evicted
+	svc.mu.Lock()
+	st := svc.tokens[tokOutsider]
+	st.ExpiresAt = 1
+	svc.tokens[tokOutsider] = st
+	svc.mu.Unlock()
+	reqExp := httptest.NewRequest(http.MethodGet, "/api/v1/profile", nil)
+	reqExp.Header.Set("Authorization", "Bearer "+tokOutsider)
+	recExp := httptest.NewRecorder()
+	h.ServeHTTP(recExp, reqExp)
+	if recExp.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for expired token, got %d", recExp.Code)
+	}
+	svc.mu.Lock()
+	_, stillPresent := svc.tokens[tokOutsider]
+	svc.mu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected expired token evicted from memory")
+	}
+}
+
+func TestRoomBotDifficultyNormalizationAndBattlePassThrough(t *testing.T) {
+	secret := "test-strong-secret-key-at-least-24-chars"
+	stateFile := filepath.Join(t.TempDir(), "lh_diff_state.json")
+	var received battleCreateReq
+	mockBattle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&received)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer mockBattle.Close()
+
+	svc, err := NewService(Config{
+		SharedSecret:      secret,
+		BattleInternalURL: mockBattle.URL,
+		BattlePublicWSURL: "ws://127.0.0.1:19500",
+		PublicSelfURL:     "http://127.0.0.1:19480",
+		StateFile:         stateFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := svc.Handler()
+
+	loginBody, _ := json.Marshal(map[string]string{"user_id": "u_diff", "nickname": "测AI", "platform": "pc_steam"})
+	recLogin := httptest.NewRecorder()
+	h.ServeHTTP(recLogin, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(loginBody)))
+	var loginOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(recLogin.Body.Bytes(), &loginOut)
+
+	postAuth := func(path string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+loginOut.Token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unknown value must normalize to "normal".
+	recBad := postAuth("/api/v1/rooms/create", map[string]any{"mode": "classic_pvp", "bot_difficulty": "godmode"})
+	if recBad.Code != http.StatusOK || !bytes.Contains(recBad.Body.Bytes(), []byte(`"bot_difficulty":"normal"`)) {
+		t.Fatalf("expected invalid bot_difficulty normalized to normal, got %d %s", recBad.Code, recBad.Body.String())
+	}
+
+	// Valid "master" must persist on room and pass through to battle server.
+	recMaster := postAuth("/api/v1/rooms/create", map[string]any{"mode": "classic_pvp", "bot_difficulty": "master"})
+	var created struct {
+		Room LobbyRoom `json:"room"`
+	}
+	_ = json.Unmarshal(recMaster.Body.Bytes(), &created)
+	if created.Room.BotDifficulty != "master" {
+		t.Fatalf("expected master difficulty on room, got %q", created.Room.BotDifficulty)
+	}
+	recStart := postAuth("/api/v1/rooms/start", map[string]any{"room_id": created.Room.RoomID})
+	if recStart.Code != http.StatusOK || !bytes.Contains(recStart.Body.Bytes(), []byte(`"bot_difficulty":"master"`)) {
+		t.Fatalf("expected start response bot_difficulty=master, got %d %s", recStart.Code, recStart.Body.String())
+	}
+	if received.BotDifficulty != "master" {
+		t.Fatalf("expected battle create payload bot_difficulty=master, got %q", received.BotDifficulty)
+	}
+}

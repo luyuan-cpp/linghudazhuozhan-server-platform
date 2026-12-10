@@ -74,6 +74,11 @@ type UserProfile struct {
 	FireworkGiftCoins      int                 `json:"firework_gift_coins"`
 	WeeklyAdWeekKey        string              `json:"weekly_ad_week_key"`
 	WeeklyAdClaims         int                 `json:"weekly_ad_claims"`
+	SeasonTerm             int                 `json:"season_term"`
+	SeasonPoints           int                 `json:"season_points"`
+	UnlockedBadges         []string            `json:"unlocked_badges"`
+	RetroTargetSeasonID    string              `json:"retro_target_season_id"`
+	RetroPoints            int                 `json:"retro_points"`
 	ReservoirCoins         int                 `json:"reservoir_coins"`
 	MatchesPlayed          int                 `json:"matches_played"`
 	MatchesWon             int                 `json:"matches_won"`
@@ -112,6 +117,7 @@ type LobbyRoom struct {
 	GoldenDuelPending bool         `json:"golden_duel_pending"`
 	GoldenDuelActive  bool         `json:"golden_duel_active"`
 	PublicDuelTitle   string       `json:"public_duel_title"`
+	BotDifficulty     string       `json:"bot_difficulty"`
 	FireworkCount     int          `json:"firework_count"`
 	Members           []RoomMember `json:"members"`
 }
@@ -151,6 +157,14 @@ type battleCreateReq struct {
 	TeamResonanceSkin string               `json:"team_resonance_skin"`
 	GoldenDuelActive  bool                 `json:"golden_duel_active"`
 	PublicDuelTitle   string               `json:"public_duel_title"`
+	BotDifficulty     string               `json:"bot_difficulty"`
+	PuzzleID          string               `json:"puzzle_id"`
+	PuzzleSpecRev     int                  `json:"puzzle_spec_rev"`
+	IsAuthorVerify    bool                 `json:"is_author_verify"`
+	WorkshopTileTheme string               `json:"workshop_tile_theme"`
+	BubbleLimit       int                  `json:"bubble_limit"`
+	CustomCrates      []GridCoord          `json:"custom_crates"`
+	CustomWalls       []GridCoord          `json:"custom_walls"`
 	SettlementURL     string               `json:"settlement_url"`
 	Players           []battleCreatePlayer `json:"players"`
 }
@@ -177,6 +191,9 @@ type SettlementPayload struct {
 	MapID               string             `json:"map_id"`
 	Affix               string             `json:"affix"`
 	ExpeditionChapter   string             `json:"expedition_chapter"`
+	PuzzleID            string             `json:"puzzle_id"`
+	PuzzleSpecRev       int                `json:"puzzle_spec_rev"`
+	IsAuthorVerify      bool               `json:"is_author_verify"`
 	WinnerTeam          int                `json:"winner_team"`
 	DurationSec         int                `json:"duration_sec"`
 	TeamResonanceActive bool               `json:"team_resonance_active"`
@@ -193,9 +210,20 @@ type Config struct {
 	StateFile         string
 }
 
+const (
+	sessionTokenTTLSec  = 7 * 24 * 3600
+	maxFireworksPerRoom = 5
+)
+
+type sessionToken struct {
+	UserID    string
+	ExpiresAt int64
+}
+
 type Service struct {
 	cfg           Config
 	catalog       fairplay.Catalog
+	modeByID      map[string]fairplay.ModeDef
 	itemByID      map[string]fairplay.ShopItem
 	bundleByID    map[string]fairplay.BundleDef
 	choiceBoxByID map[string]fairplay.ChoiceBoxDef
@@ -206,10 +234,14 @@ type Service struct {
 
 	mu                sync.Mutex
 	users             map[string]*UserProfile
-	tokens            map[string]string // token -> userID
+	tokens            map[string]sessionToken // token -> session with TTL
 	rooms             map[string]*LobbyRoom
 	processedReceipts map[string]bool
 	settledRooms      map[string]bool
+	cupMatches        []CupMatch
+	cupPredictions    []CupPrediction
+	championShowcase  []ChampionShowcaseEntry
+	puzzles           map[string]*WorkshopPuzzle
 }
 
 func NewService(cfg Config) (*Service, error) {
@@ -220,6 +252,7 @@ func NewService(cfg Config) (*Service, error) {
 	s := &Service{
 		cfg:               cfg,
 		catalog:           cat,
+		modeByID:          make(map[string]fairplay.ModeDef, len(cat.Modes)),
 		itemByID:          make(map[string]fairplay.ShopItem, len(cat.ShopItems)),
 		bundleByID:        make(map[string]fairplay.BundleDef, len(cat.Bundles)),
 		choiceBoxByID:     make(map[string]fairplay.ChoiceBoxDef, len(cat.ChoiceBoxes)),
@@ -228,10 +261,21 @@ func NewService(cfg Config) (*Service, error) {
 		affixByID:         make(map[string]fairplay.AffixDef, len(cat.Affixes)),
 		httpClient:        &http.Client{Timeout: 6 * time.Second},
 		users:             make(map[string]*UserProfile),
-		tokens:            make(map[string]string),
+		tokens:            make(map[string]sessionToken),
 		rooms:             make(map[string]*LobbyRoom),
 		processedReceipts: make(map[string]bool),
 		settledRooms:      make(map[string]bool),
+		cupMatches:        defaultCupMatches(),
+		cupPredictions:    []CupPrediction{},
+		championShowcase:  defaultChampionShowcase(),
+		puzzles:           make(map[string]*WorkshopPuzzle),
+	}
+	for _, dp := range defaultWorkshopPuzzles() {
+		cp := dp
+		s.puzzles[cp.PuzzleID] = &cp
+	}
+	for _, m := range cat.Modes {
+		s.modeByID[m.ModeID] = m
 	}
 	for _, it := range cat.ShopItems {
 		s.itemByID[it.ItemID] = it
@@ -267,6 +311,19 @@ func NewService(cfg Config) (*Service, error) {
 	for _, rm := range st.SettledRooms {
 		s.settledRooms[rm] = true
 	}
+	if len(st.CupMatches) > 0 {
+		s.cupMatches = st.CupMatches
+	}
+	if len(st.CupPredictions) > 0 {
+		s.cupPredictions = st.CupPredictions
+	}
+	if len(st.ChampionShowcase) > 0 {
+		s.championShowcase = st.ChampionShowcase
+	}
+	for i := range st.Puzzles {
+		cp := st.Puzzles[i]
+		s.puzzles[cp.PuzzleID] = &cp
+	}
 	return s, nil
 }
 
@@ -289,10 +346,19 @@ func (s *Service) persistLocked() error {
 		rooms = append(rooms, r)
 	}
 	sort.Strings(rooms)
+	puzzles := make([]WorkshopPuzzle, 0, len(s.puzzles))
+	for _, p := range s.puzzles {
+		puzzles = append(puzzles, *p)
+	}
+	sort.Slice(puzzles, func(i, j int) bool { return puzzles[i].PuzzleID < puzzles[j].PuzzleID })
 	return saveStateAtomic(s.cfg.StateFile, PersistedState{
 		Users:             users,
 		ProcessedReceipts: receipts,
 		SettledRooms:      rooms,
+		CupMatches:        s.cupMatches,
+		CupPredictions:    s.cupPredictions,
+		ChampionShowcase:  s.championShowcase,
+		Puzzles:           puzzles,
 	})
 }
 
@@ -313,6 +379,15 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/wardrobe/outfit_code", s.handleOutfitCode)
 	mux.HandleFunc("/api/v1/wardrobe/copy_outfit", s.handleCopyOutfit)
 	mux.HandleFunc("/api/v1/social/pact", s.handleSwornPact)
+	mux.HandleFunc("/api/v1/season/state", s.handleSeasonState)
+	mux.HandleFunc("/api/v1/season/retro_target", s.handleSeasonRetroTarget)
+	mux.HandleFunc("/api/v1/cup/state", s.handleCupState)
+	mux.HandleFunc("/api/v1/cup/predict", s.handleCupPredict)
+	mux.HandleFunc("/api/v1/cup/showcase_register", s.handleCupShowcaseRegister)
+	mux.HandleFunc("/api/v1/workshop/list", s.handleWorkshopList)
+	mux.HandleFunc("/api/v1/workshop/save", s.handleWorkshopSave)
+	mux.HandleFunc("/api/v1/workshop/play", s.handleWorkshopPlay)
+	mux.HandleFunc("/api/v1/workshop/like", s.handleWorkshopLike)
 	mux.HandleFunc("/api/v1/rooms/create", s.handleRoomCreate)
 	mux.HandleFunc("/api/v1/rooms/list", s.handleRoomList)
 	mux.HandleFunc("/api/v1/rooms/join", s.handleRoomJoin)
@@ -379,12 +454,24 @@ func (s *Service) authUserLocked(r *http.Request) (*UserProfile, bool) {
 		return nil, false
 	}
 	tok := strings.TrimSpace(auth[7:])
-	uid, ok := s.tokens[tok]
+	st, ok := s.tokens[tok]
 	if !ok {
 		return nil, false
 	}
-	u, ok := s.users[uid]
+	if time.Now().Unix() > st.ExpiresAt {
+		delete(s.tokens, tok)
+		return nil, false
+	}
+	u, ok := s.users[st.UserID]
 	return u, ok
+}
+
+func truncateRunes(s string, maxLen int) string {
+	r := []rune(s)
+	if len(r) <= maxLen {
+		return s
+	}
+	return string(r[:maxLen])
 }
 
 func hasString(list []string, target string) bool {
@@ -428,6 +515,9 @@ func (s *Service) ensureProfileDefaultsLocked(u *UserProfile) {
 	}
 	if u.CompanionProgresses == nil {
 		u.CompanionProgresses = []CompanionProgress{}
+	}
+	if u.UnlockedBadges == nil {
+		u.UnlockedBadges = []string{}
 	}
 	if u.ActivePassID == "" || func() bool { _, ok := s.passByID[u.ActivePassID]; return !ok }() {
 		u.ActivePassID = s.catalog.TravelPass[0].PassID
@@ -692,15 +782,15 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}{OK: false, Message: "invalid json"})
 		return
 	}
-	uid := strings.TrimSpace(req.UserID)
+	uid := truncateRunes(strings.TrimSpace(req.UserID), 64)
 	if uid == "" {
 		uid = "player_" + randHex(4)
 	}
-	nick := strings.TrimSpace(req.Nickname)
+	nick := truncateRunes(strings.TrimSpace(req.Nickname), 24)
 	if nick == "" {
-		nick = uid
+		nick = truncateRunes(uid, 24)
 	}
-	platform := strings.TrimSpace(req.Platform)
+	platform := truncateRunes(strings.TrimSpace(req.Platform), 32)
 	if platform == "" {
 		platform = "pc_steam"
 	}
@@ -741,8 +831,15 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		u.LastLoginUnix = now
 	}
+	if len(s.tokens) > 256 {
+		for k, st := range s.tokens {
+			if now > st.ExpiresAt {
+				delete(s.tokens, k)
+			}
+		}
+	}
 	token := "lh_" + randHex(16)
-	s.tokens[token] = uid
+	s.tokens[token] = sessionToken{UserID: uid, ExpiresAt: now + sessionTokenTTLSec}
 	_ = s.persistLocked()
 
 	writeJSON(w, http.StatusOK, struct {
@@ -946,7 +1043,7 @@ func (s *Service) handleShopPurchase(w http.ResponseWriter, r *http.Request) {
 			}{OK: false, Message: "all bundle items already owned"})
 			return
 		}
-		totalCost = (rawMissing * (100 - b.DiscountPercent)) / 100
+		totalCost = (rawMissing*(100-b.DiscountPercent) + 99) / 100
 	} else if req.ChoiceBoxID != "" {
 		cb, exists := s.choiceBoxByID[req.ChoiceBoxID]
 		if !exists {
@@ -1755,6 +1852,27 @@ func (s *Service) handleRoomFirework(w http.ResponseWriter, r *http.Request) {
 		}{OK: false, Message: "room not found"})
 		return
 	}
+	isMember := false
+	for _, m := range rm.Members {
+		if m.UserID == u.UserID {
+			isMember = true
+			break
+		}
+	}
+	if !isMember {
+		writeJSON(w, http.StatusForbidden, struct {
+			OK      bool   `json:"ok"`
+			Message string `json:"message"`
+		}{OK: false, Message: "only room members can cast celebration fireworks"})
+		return
+	}
+	if rm.FireworkCount >= maxFireworksPerRoom {
+		writeJSON(w, http.StatusTooManyRequests, struct {
+			OK      bool   `json:"ok"`
+			Message string `json:"message"`
+		}{OK: false, Message: "room celebration firework limit reached"})
+		return
+	}
 	if u.FireworkStock <= 0 {
 		writeJSON(w, http.StatusPaymentRequired, struct {
 			OK      bool   `json:"ok"`
@@ -1865,6 +1983,7 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		ExpeditionChapter string `json:"expedition_chapter"`
 		UseGoldenScroll   bool   `json:"use_golden_scroll"`
 		PublicDuelTitle   string `json:"public_duel_title"`
+		BotDifficulty     string `json:"bot_difficulty"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
 
@@ -1882,11 +2001,25 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 	if req.Mode == "" {
 		req.Mode = "classic_pvp"
 	}
+	if _, ok := s.modeByID[req.Mode]; !ok {
+		writeJSON(w, http.StatusBadRequest, struct {
+			OK      bool   `json:"ok"`
+			Message string `json:"message"`
+		}{OK: false, Message: "invalid mode"})
+		return
+	}
 	if req.MapID == "" {
 		req.MapID = "spring_town_01"
 	}
 	if req.Affix == "" {
 		req.Affix = "standard"
+	}
+	if _, ok := s.affixByID[req.Affix]; !ok {
+		writeJSON(w, http.StatusBadRequest, struct {
+			OK      bool   `json:"ok"`
+			Message string `json:"message"`
+		}{OK: false, Message: "invalid affix"})
+		return
 	}
 	secAffix := strings.TrimSpace(req.SecondaryAffix)
 	if secAffix != "" {
@@ -1939,6 +2072,7 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	botDiff := normalizeBotDifficulty(req.BotDifficulty)
 	roomID := "lhroom_" + randHex(4)
 	rm := &LobbyRoom{
 		RoomID:            roomID,
@@ -1951,6 +2085,7 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		Status:            "waiting",
 		GoldenDuelPending: req.UseGoldenScroll,
 		PublicDuelTitle:   duelTitle,
+		BotDifficulty:     botDiff,
 		Members:           []RoomMember{s.buildRoomMemberLocked(u, 1, nowUnix, false)},
 	}
 	s.recomputeRoomSharedPerksLocked(rm)
@@ -1960,6 +2095,15 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		OK   bool      `json:"ok"`
 		Room LobbyRoom `json:"room"`
 	}{OK: true, Room: *rm})
+}
+
+func normalizeBotDifficulty(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "casual", "normal", "master":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "normal"
+	}
 }
 
 func bubbleSkinNum(itemID string) string {
@@ -2072,6 +2216,27 @@ func (s *Service) handleRoomReady(w http.ResponseWriter, r *http.Request) {
 			OK      bool   `json:"ok"`
 			Message string `json:"message"`
 		}{OK: false, Message: "room not found"})
+		return
+	}
+	isMember := false
+	for _, m := range rm.Members {
+		if m.UserID == u.UserID {
+			isMember = true
+			break
+		}
+	}
+	if !isMember {
+		writeJSON(w, http.StatusForbidden, struct {
+			OK      bool   `json:"ok"`
+			Message string `json:"message"`
+		}{OK: false, Message: "only room members can cast celebration fireworks"})
+		return
+	}
+	if rm.FireworkCount >= maxFireworksPerRoom {
+		writeJSON(w, http.StatusTooManyRequests, struct {
+			OK      bool   `json:"ok"`
+			Message string `json:"message"`
+		}{OK: false, Message: "room celebration firework limit reached"})
 		return
 	}
 	for i := range rm.Members {
@@ -2213,6 +2378,7 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 		TeamResonanceSkin: rm.TeamResonanceSkin,
 		GoldenDuelActive:  goldenActive,
 		PublicDuelTitle:   rm.PublicDuelTitle,
+		BotDifficulty:     rm.BotDifficulty,
 		SettlementURL:     strings.TrimRight(s.cfg.PublicSelfURL, "/") + "/internal/settlement",
 		Players:           players,
 	}
@@ -2290,6 +2456,7 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 		SecondaryAffix    string         `json:"secondary_affix"`
 		ExpeditionChapter string         `json:"expedition_chapter"`
 		GoldenDuelActive  bool           `json:"golden_duel_active"`
+		BotDifficulty     string         `json:"bot_difficulty"`
 	}{
 		OK:                true,
 		RoomID:            rm.RoomID,
@@ -2301,6 +2468,7 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 		SecondaryAffix:    rm.SecondaryAffix,
 		ExpeditionChapter: rm.ExpeditionChapter,
 		GoldenDuelActive:  rm.GoldenDuelActive,
+		BotDifficulty:     rm.BotDifficulty,
 	})
 }
 
@@ -2405,9 +2573,15 @@ func (s *Service) handleSettlement(w http.ResponseWriter, r *http.Request) {
 	if rm, ok := s.rooms[payload.RoomID]; ok {
 		rm.Status = "finished"
 	}
+	s.applyPuzzleSettlementLocked(payload)
+	now := time.Now()
 	for _, ps := range payload.Players {
 		u, ok := s.users[ps.UserID]
 		if !ok {
+			continue
+		}
+		// Workshop puzzle rooms are 0-economy pure intellect challenges (zero inflation).
+		if payload.Mode == "workshop_puzzle" {
 			continue
 		}
 		u.MatchesPlayed++
@@ -2417,6 +2591,11 @@ func (s *Service) handleSettlement(w http.ResponseWriter, r *http.Request) {
 		u.TotalKills += ps.Kills
 		u.TotalRescues += ps.Rescues
 		s.creditPassXPLocked(u, ps.PassXP)
+		seasonPts := 1
+		if ps.Won {
+			seasonPts = 2
+		}
+		s.creditSeasonPointsLocked(u, seasonPts, now)
 		compID := ps.CompanionID
 		if compID == "" {
 			compID = u.EquippedCompanion
