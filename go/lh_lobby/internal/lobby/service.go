@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/luyuan-cpp/linghudazhuozhan-server-platform/go/lh_lobby/internal/fairplay"
+	"github.com/luyuan-cpp/linghudazhuozhan-server-platform/go/lh_lobby/internal/quota"
 )
 
 // All HTTP payloads use Unity JsonUtility-compatible flat arrays (no dynamic maps).
@@ -221,6 +222,7 @@ type sessionToken struct {
 }
 
 type Service struct {
+	limits        quota.Table
 	cfg           Config
 	catalog       fairplay.Catalog
 	modeByID      map[string]fairplay.ModeDef
@@ -399,7 +401,30 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/rooms/start", s.handleRoomStart)
 	mux.HandleFunc("/api/v1/rooms/reconnect", s.handleRoomReconnect)
 	mux.HandleFunc("/internal/settlement", s.handleSettlement)
-	return withCORS(mux)
+	return withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			now := time.Now()
+			ip := quota.IP(r)
+			allowed := s.limits.Take("ip/"+ip, now, 30, 100, 0)
+			if allowed && r.URL.Path == "/api/v1/auth/login" {
+				allowed = s.limits.Take("login/"+ip, now, 2, 12, 0)
+			} else if allowed && r.Header.Get("Authorization") != "" {
+				s.mu.Lock()
+				user, ok := s.authUserLocked(r)
+				s.mu.Unlock()
+				if ok {
+					allowed = s.limits.Take("user/"+user.UserID, now, 10, 40, 0)
+				}
+			}
+			if !allowed {
+				w.Header().Set("Retry-After", "1")
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "message": "request limit reached"})
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 func withCORS(next http.Handler) http.Handler {
@@ -2455,9 +2480,13 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	exp := time.Now().Add(20 * time.Minute).Unix()
-	tickets := make([]MemberTicket, 0, len(membersSnap))
+	tickets := make([]MemberTicket, 0, 1)
 	myTicket := ""
 	for _, m := range membersSnap {
+		// Guests exchange their own authenticated session for a ticket via rooms/reconnect.
+		if m.UserID != u.UserID {
+			continue
+		}
 		tk, _ := signTicket(s.cfg.SharedSecret, ticketClaims{
 			RoomID:       rm.RoomID,
 			UserID:       m.UserID,
@@ -2469,9 +2498,7 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 			ExpUnix:      exp,
 		})
 		tickets = append(tickets, MemberTicket{UserID: m.UserID, Ticket: tk})
-		if m.UserID == u.UserID {
-			myTicket = tk
-		}
+		myTicket = tk
 	}
 
 	writeJSON(w, http.StatusOK, struct {
