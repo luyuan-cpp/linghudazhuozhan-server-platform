@@ -220,10 +220,10 @@ func TestExtendedFairPlayBookshelfTrialOOTDPactFireworkAndDualAffix(t *testing.T
 	tokHost := login("u_host")
 	tokFriend := login("u_friend")
 
-	// 1) 1-hour free trial must never grant permanent ownership
+	// 1) single-match free trial must never grant permanent ownership
 	recTrial := postAuth("/api/v1/wardrobe/trial", tokFriend, map[string]any{"item_id": "companion_jade_panda"})
 	if recTrial.Code != http.StatusOK || !bytes.Contains(recTrial.Body.Bytes(), []byte(`"permanent_granted":false`)) {
-		t.Fatalf("expected 1h trial ok without permanent grant, got %d %s", recTrial.Code, recTrial.Body.String())
+		t.Fatalf("expected single-match trial ok without permanent grant, got %d %s", recTrial.Code, recTrial.Body.String())
 	}
 	if hasString(svc.users["u_friend"].OwnedItems, "companion_jade_panda") {
 		t.Fatalf("trial item leaked into permanent OwnedItems")

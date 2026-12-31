@@ -688,15 +688,25 @@ func (s *Service) handleWorkshopPlay(w http.ResponseWriter, r *http.Request) {
 		}{OK: false, Message: "puzzle must pass author self-verification before others can play"})
 		return
 	}
-	p.Plays++
+	member := s.buildRoomMemberLocked(u, 1, time.Now().Unix())
+	trials, reserved := s.reserveTrialsLocked([]RoomMember{member})
+	if !reserved {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "message": "a trial is already starting"})
+		return
+	}
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.releaseTrialsLocked(trials)
+	}()
 	roomID := "lhpuz_" + randHex(4)
-	member := s.buildRoomMemberLocked(u, 1, time.Now().Unix(), false)
 	createPayload := battleCreateReq{
 		RoomID:            roomID,
 		Mode:              "workshop_puzzle",
 		MapID:             "workshop_" + p.PuzzleID,
 		Affix:             "standard",
-		TeamResonanceSkin: u.EquippedResonance,
+		TeamResonanceSkin: member.ResonanceID,
 		PuzzleID:          p.PuzzleID,
 		PuzzleSpecRev:     p.SpecRevision,
 		IsAuthorVerify:    req.IsAuthorVerify,
@@ -718,7 +728,6 @@ func (s *Service) handleWorkshopPlay(w http.ResponseWriter, r *http.Request) {
 			TeamID:         1,
 		}},
 	}
-	_ = s.persistLocked()
 	s.mu.Unlock()
 
 	rawBody, _ := json.Marshal(createPayload)
@@ -750,6 +759,11 @@ func (s *Service) handleWorkshopPlay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.mu.Lock()
+	s.consumeTrialsLocked(trials)
+	p.Plays++
+	_ = s.persistLocked()
+	s.mu.Unlock()
 	tk, _ := signTicket(s.cfg.SharedSecret, ticketClaims{
 		RoomID:       roomID,
 		UserID:       member.UserID,

@@ -236,6 +236,7 @@ type Service struct {
 	users             map[string]*UserProfile
 	tokens            map[string]sessionToken // token -> session with TTL
 	rooms             map[string]*LobbyRoom
+	trialStarts       map[string]bool
 	processedReceipts map[string]bool
 	settledRooms      map[string]bool
 	cupMatches        []CupMatch
@@ -263,6 +264,7 @@ func NewService(cfg Config) (*Service, error) {
 		users:             make(map[string]*UserProfile),
 		tokens:            make(map[string]sessionToken),
 		rooms:             make(map[string]*LobbyRoom),
+		trialStarts:       make(map[string]bool),
 		processedReceipts: make(map[string]bool),
 		settledRooms:      make(map[string]bool),
 		cupMatches:        defaultCupMatches(),
@@ -665,7 +667,7 @@ func (s *Service) userCanEquipItemLocked(u *UserProfile, itemID string, nowUnix 
 	return false
 }
 
-func (s *Service) buildRoomMemberLocked(u *UserProfile, teamID int, nowUnix int64, consumeSingleTrial bool) RoomMember {
+func (s *Service) buildRoomMemberLocked(u *UserProfile, teamID int, nowUnix int64) RoomMember {
 	bubble := u.EquippedBubble
 	outfit := u.EquippedOutfit
 	resonance := u.EquippedResonance
@@ -703,9 +705,6 @@ func (s *Service) buildRoomMemberLocked(u *UserProfile, teamID int, nowUnix int6
 	}
 	if u.SingleMatchTrialItem != "" {
 		applyTemp(u.SingleMatchTrialItem)
-		if consumeSingleTrial {
-			u.SingleMatchTrialItem = ""
-		}
 	}
 	if !s.userCanEquipItemLocked(u, bubble, nowUnix) {
 		bubble = ""
@@ -1267,6 +1266,10 @@ func (s *Service) handleAdReward(w http.ResponseWriter, r *http.Request) {
 			}{OK: false, Message: "item already permanently owned"})
 			return
 		}
+		if u.SingleMatchTrialItem != "" {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "message": "a trial is already pending"})
+			return
+		}
 		u.SingleMatchTrialItem = it.ItemID
 		trialGranted = it.ItemID
 	case "coop_revive_once":
@@ -1524,7 +1527,7 @@ func (s *Service) handleWardrobeTrial(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, struct {
 			OK      bool   `json:"ok"`
 			Message string `json:"message"`
-		}{OK: false, Message: "item is not eligible for 1-hour free trial"})
+		}{OK: false, Message: "item is not eligible for single-match free trial"})
 		return
 	}
 	if hasString(u.OwnedItems, it.ItemID) {
@@ -1536,14 +1539,18 @@ func (s *Service) handleWardrobeTrial(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	nowUnix := now.Unix()
+	if u.SingleMatchTrialItem != "" {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "message": "a trial is already pending"})
+		return
+	}
 	usedPartyQuota := false
 	if hasString(u.TrialUsedItems, it.ItemID) {
-		// Allow repeat 1-hour trial if active Party Host Pass has remaining weekly quota (3/week).
+		// Allow repeat single-match trial if active Party Host Pass has remaining weekly quota (3/week).
 		if u.PartyPassExpiresUnix <= nowUnix {
 			writeJSON(w, http.StatusConflict, struct {
 				OK      bool   `json:"ok"`
 				Message string `json:"message"`
-			}{OK: false, Message: "free 1-hour trial for this item already used"})
+			}{OK: false, Message: "free single-match trial for this item already used"})
 			return
 		}
 		wk := isoWeekKey(now)
@@ -1565,8 +1572,7 @@ func (s *Service) handleWardrobeTrial(w http.ResponseWriter, r *http.Request) {
 		sort.Strings(u.TrialUsedItems)
 	}
 	// Strictly temporary: never inserts into OwnedItems.
-	u.TrialItemID = it.ItemID
-	u.TrialExpiresUnix = nowUnix + 3600
+	u.SingleMatchTrialItem = it.ItemID
 	_ = s.persistLocked()
 
 	writeJSON(w, http.StatusOK, struct {
@@ -1578,8 +1584,8 @@ func (s *Service) handleWardrobeTrial(w http.ResponseWriter, r *http.Request) {
 		Profile          UserProfile `json:"profile"`
 	}{
 		OK:               true,
-		TrialItemID:      u.TrialItemID,
-		TrialExpiresUnix: u.TrialExpiresUnix,
+		TrialItemID:      u.SingleMatchTrialItem,
+		TrialExpiresUnix: 0,
 		UsedPartyQuota:   usedPartyQuota,
 		PermanentGranted: false,
 		Profile:          *u,
@@ -2086,7 +2092,7 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		GoldenDuelPending: req.UseGoldenScroll,
 		PublicDuelTitle:   duelTitle,
 		BotDifficulty:     botDiff,
-		Members:           []RoomMember{s.buildRoomMemberLocked(u, 1, nowUnix, false)},
+		Members:           []RoomMember{s.buildRoomMemberLocked(u, 1, nowUnix)},
 	}
 	s.recomputeRoomSharedPerksLocked(rm)
 	s.rooms[roomID] = rm
@@ -2184,7 +2190,7 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 	if rm.Mode == "coop_expedition" {
 		team = 1
 	}
-	rm.Members = append(rm.Members, s.buildRoomMemberLocked(u, team, time.Now().Unix(), false))
+	rm.Members = append(rm.Members, s.buildRoomMemberLocked(u, team, time.Now().Unix()))
 	s.recomputeRoomSharedPerksLocked(rm)
 
 	writeJSON(w, http.StatusOK, struct {
@@ -2339,10 +2345,30 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowUnix := time.Now().Unix()
-	// Refresh member loadouts cleanly at match start (applying active 1h trial or consuming 1-match trial).
+	// Snapshot the trial before dispatch. Do not consume it on a failed start.
+	if rm.Status != "waiting" {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "message": "room is no longer waiting"})
+		return
+	}
+	trials, reserved := s.reserveTrialsLocked(rm.Members)
+	if !reserved {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "message": "a trial is already starting"})
+		return
+	}
+	rm.Status = "starting"
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if rm.Status == "starting" {
+			rm.Status = "waiting"
+		}
+		s.releaseTrialsLocked(trials)
+	}()
 	for i := range rm.Members {
 		if mu, exists := s.users[rm.Members[i].UserID]; exists {
-			rm.Members[i] = s.buildRoomMemberLocked(mu, rm.Members[i].TeamID, nowUnix, true)
+			rm.Members[i] = s.buildRoomMemberLocked(mu, rm.Members[i].TeamID, nowUnix)
 		}
 	}
 	s.recomputeRoomSharedPerksLocked(rm)
@@ -2415,7 +2441,10 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	rm.Status = "in_battle"
+	if rm.Status == "starting" {
+		rm.Status = "in_battle"
+	}
+	s.consumeTrialsLocked(trials)
 	// Deduct Golden Duel Scroll ONLY after battle room creation succeeds (zero loss if room aborts).
 	if goldenActive && u.GoldenScrollStock > 0 {
 		u.GoldenScrollStock--
