@@ -13,7 +13,7 @@ import (
 func main() {
 	addr := strings.TrimSpace(os.Getenv("LH_LOBBY_ADDR"))
 	if addr == "" {
-		addr = ":19480"
+		addr = "127.0.0.1:19480"
 	}
 	env := strings.ToLower(strings.TrimSpace(os.Getenv("LH_ENV")))
 	secret := strings.TrimSpace(os.Getenv("LH_SHARED_SECRET"))
@@ -44,7 +44,12 @@ func main() {
 		}
 	}
 
+	channels, err := lobby.ChannelConfig(env, os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
 	svc, err := lobby.NewService(lobby.Config{
+		Channels:          channels,
 		SharedSecret:      secret,
 		BattleInternalURL: battleInternal,
 		BattlePublicWSURL: battlePublicWS,

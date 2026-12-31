@@ -204,6 +204,7 @@ type SettlementPayload struct {
 }
 
 type Config struct {
+	Channels          Channels
 	SharedSecret      string
 	BattleInternalURL string
 	BattlePublicWSURL string
@@ -303,6 +304,9 @@ func NewService(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(st.Users) > 0 && st.VerifiedAccounts != (cfg.Channels.Auth != nil) {
+		return nil, fmt.Errorf("use separate state files for sandbox and verified accounts")
+	}
 	for i := range st.Users {
 		u := st.Users[i]
 		cp := u
@@ -356,6 +360,7 @@ func (s *Service) persistLocked() error {
 	}
 	sort.Slice(puzzles, func(i, j int) bool { return puzzles[i].PuzzleID < puzzles[j].PuzzleID })
 	return saveStateAtomic(s.cfg.StateFile, PersistedState{
+		VerifiedAccounts:  s.cfg.Channels.Auth != nil,
 		Users:             users,
 		ProcessedReceipts: receipts,
 		SettledRooms:      rooms,
@@ -373,15 +378,24 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("/api/v1/profile", s.handleProfile)
 	mux.HandleFunc("/api/v1/profile/save", s.handleProfileSave)
-	mux.HandleFunc("/api/v1/shop/purchase", s.handleShopPurchase)
-	mux.HandleFunc("/api/v1/ads/reward", s.handleAdReward)
+	// Keep unverified economics disabled at the route, independent of client UI.
+	protect := func(blocked bool, fn http.HandlerFunc) http.HandlerFunc {
+		if !blocked {
+			return fn
+		}
+		return func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "message": "channel verification unavailable"})
+		}
+	}
+	mux.HandleFunc("/api/v1/shop/purchase", protect(s.cfg.Channels.BlockPurchases, s.handleShopPurchase))
+	mux.HandleFunc("/api/v1/ads/reward", protect(s.cfg.Channels.BlockAds, s.handleAdReward))
 	mux.HandleFunc("/api/v1/pass/select", s.handlePassSelect)
-	mux.HandleFunc("/api/v1/pass/unlock", s.handlePassUnlock)
+	mux.HandleFunc("/api/v1/pass/unlock", protect(s.cfg.Channels.BlockPurchases, s.handlePassUnlock))
 	mux.HandleFunc("/api/v1/pass/claim", s.handlePassClaim)
 	mux.HandleFunc("/api/v1/reservoir/claim", s.handleReservoirClaim)
 	mux.HandleFunc("/api/v1/wardrobe/trial", s.handleWardrobeTrial)
 	mux.HandleFunc("/api/v1/wardrobe/outfit_code", s.handleOutfitCode)
-	mux.HandleFunc("/api/v1/wardrobe/copy_outfit", s.handleCopyOutfit)
+	mux.HandleFunc("/api/v1/wardrobe/copy_outfit", protect(s.cfg.Channels.BlockPurchases, s.handleCopyOutfit))
 	mux.HandleFunc("/api/v1/social/pact", s.handleSwornPact)
 	mux.HandleFunc("/api/v1/season/state", s.handleSeasonState)
 	mux.HandleFunc("/api/v1/season/retro_target", s.handleSeasonRetroTarget)
@@ -798,6 +812,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		UserID   string `json:"user_id"`
 		Nickname string `json:"nickname"`
 		Platform string `json:"platform"`
+		Ticket   string `json:"channel_ticket"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, struct {
@@ -807,7 +822,16 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid := truncateRunes(strings.TrimSpace(req.UserID), 64)
-	if uid == "" {
+	starterJade := 1000
+	if verifier := s.cfg.Channels.Auth; verifier != nil {
+		verified, err := verifier.Exchange(r.Context(), req.Platform, req.Ticket)
+		if err != nil || verified == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "message": "channel login failed"})
+			return
+		}
+		uid = verified
+		starterJade = 0
+	} else if uid == "" {
 		uid = "player_" + randHex(4)
 	}
 	nick := truncateRunes(strings.TrimSpace(req.Nickname), 24)
@@ -830,7 +854,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 			Platform:            platform,
 			SaveVersion:         1,
 			SelectedHeroID:      "guan_yu",
-			JadeBalance:         1000, // Starter allowance for testing & fair cosmetics
+			JadeBalance:         starterJade,
 			CosmeticCoins:       200,
 			OwnedItems:          []string{},
 			ActivePassID:        s.catalog.TravelPass[0].PassID,
@@ -1727,13 +1751,13 @@ func (s *Service) handleCopyOutfit(w http.ResponseWriter, r *http.Request) {
 
 	if !req.ConfirmPurchase {
 		writeJSON(w, http.StatusOK, struct {
-			OK            bool     `json:"ok"`
-			PreviewOnly   bool     `json:"preview_only"`
-			MissingItems  []string `json:"missing_items"`
-			OriginalJade  int      `json:"original_jade"`
-			DiscountJade  int      `json:"discount_jade"`
-			DiscountPct   int      `json:"discount_percent"`
-			CombatBonus   int      `json:"combat_bonus"`
+			OK           bool     `json:"ok"`
+			PreviewOnly  bool     `json:"preview_only"`
+			MissingItems []string `json:"missing_items"`
+			OriginalJade int      `json:"original_jade"`
+			DiscountJade int      `json:"discount_jade"`
+			DiscountPct  int      `json:"discount_percent"`
+			CombatBonus  int      `json:"combat_bonus"`
 		}{
 			OK:           true,
 			PreviewOnly:  true,

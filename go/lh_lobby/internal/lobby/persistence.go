@@ -7,6 +7,7 @@ import (
 )
 
 type PersistedState struct {
+	VerifiedAccounts  bool                    `json:"verified_accounts,omitempty"`
 	Users             []UserProfile           `json:"users"`
 	ProcessedReceipts []string                `json:"processed_receipts"`
 	SettledRooms      []string                `json:"settled_rooms"`
