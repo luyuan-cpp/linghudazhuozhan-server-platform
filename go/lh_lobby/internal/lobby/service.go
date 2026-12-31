@@ -813,6 +813,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Nickname string `json:"nickname"`
 		Platform string `json:"platform"`
 		Ticket   string `json:"channel_ticket"`
+		AppID    string `json:"channel_app_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, struct {
@@ -820,6 +821,16 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 			Message string `json:"message"`
 		}{OK: false, Message: "invalid json"})
 		return
+	}
+	// A real SDK code must never create a local sandbox account. Older Unity clients
+	// omit the optional app ID and still use the server's configured channel credentials.
+	w.Header().Set("Cache-Control", "no-store")
+	if req.Ticket != "" || req.AppID != "" {
+		app, ok := s.cfg.Channels.apps[req.Platform]
+		if s.cfg.Channels.Auth == nil || (req.AppID != "" && (!ok || req.AppID != app.id)) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "message": "channel unavailable"})
+			return
+		}
 	}
 	uid := truncateRunes(strings.TrimSpace(req.UserID), 64)
 	starterJade := 1000
@@ -891,10 +902,12 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	_ = s.persistLocked()
 
 	writeJSON(w, http.StatusOK, struct {
-		OK      bool        `json:"ok"`
-		Token   string      `json:"token"`
-		Profile UserProfile `json:"profile"`
-	}{OK: true, Token: token, Profile: *u})
+		OK        bool        `json:"ok"`
+		Token     string      `json:"token"`
+		Profile   UserProfile `json:"profile"`
+		Verified  bool        `json:"verified_channel"`
+		ExpiresAt int64       `json:"expires_at"`
+	}{OK: true, Token: token, Profile: *u, Verified: s.cfg.Channels.Auth != nil, ExpiresAt: now + sessionTokenTTLSec})
 }
 
 func (s *Service) handleProfile(w http.ResponseWriter, r *http.Request) {

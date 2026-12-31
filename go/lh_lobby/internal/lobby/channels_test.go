@@ -96,16 +96,35 @@ func TestVerifiedLoginAndEconomyGuards(t *testing.T) {
 			t.Fatalf("unexpected login response for %s, status %d", platform, rec.Code)
 		}
 		var result struct {
-			Token   string
-			Profile UserProfile
+			Token     string
+			Profile   UserProfile
+			Verified  bool  `json:"verified_channel"`
+			ExpiresAt int64 `json:"expires_at"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
 			t.Fatal(err)
 		}
-		if status == 200 && (result.Token == "" || result.Profile.JadeBalance != 0 || !strings.HasPrefix(result.Profile.UserID, "ch_")) {
+		if status == 200 && (!result.Verified || result.ExpiresAt <= 0 || rec.Header().Get("Cache-Control") != "no-store" || result.Token == "" || result.Profile.JadeBalance != 0 || !strings.HasPrefix(result.Profile.UserID, "ch_")) {
 			t.Fatal("invalid verified profile")
 		}
 		return result.Profile.UserID
+	}
+	// Wrong builds and sandbox hosts reject real codes before calling any provider.
+	for _, verify := range []bool{false, true} {
+		appID, handler := "wrong", h
+		if !verify {
+			local, e := NewService(Config{})
+			if e != nil {
+				t.Fatal(e)
+			}
+			handler, appID = local.Handler(), "wx-id"
+		}
+		data, _ := json.Marshal(map[string]string{"platform": "minigame_wechat", "channel_ticket": "first+&", "channel_app_id": appID})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/auth/login", strings.NewReader(string(data))))
+		if rec.Code != http.StatusUnauthorized || calls != 0 {
+			t.Fatal("channel binding bypassed")
+		}
 	}
 	wx := login("minigame_wechat", "first+&", 200)
 	login("minigame_wechat", "first+&", 401)

@@ -27,6 +27,7 @@ type Channels struct {
 	Auth           SessionVerifier // nil only for sandbox
 	BlockPurchases bool
 	BlockAds       bool
+	apps           map[string]channelApp
 }
 
 func ChannelConfig(env string, get func(string) string) (Channels, error) {
@@ -80,6 +81,7 @@ func ChannelConfig(env string, get func(string) string) (Channels, error) {
 		return Channels{}, errors.New("prod login requires at least one configured channel")
 	}
 	ch.Auth = v
+	ch.apps = v.apps
 	return ch, nil
 }
 
