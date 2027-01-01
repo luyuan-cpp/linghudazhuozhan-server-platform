@@ -37,6 +37,7 @@ type CompanionProgress struct {
 }
 
 type UserProfile struct {
+	TutorialDone           bool                `json:"tutorial_done"`
 	UserID                 string              `json:"user_id"`
 	Nickname               string              `json:"nickname"`
 	Platform               string              `json:"platform"`
@@ -105,6 +106,8 @@ type RoomMember struct {
 }
 
 type LobbyRoom struct {
+	RoomCode          string       `json:"room_code,omitempty"`
+	InviteExpiresAt   int64        `json:"invite_expires_at,omitempty"`
 	RoomID            string       `json:"room_id"`
 	HostUserID        string       `json:"host_user_id"`
 	Mode              string       `json:"mode"`
@@ -238,6 +241,8 @@ type Service struct {
 	mu                sync.Mutex
 	users             map[string]*UserProfile
 	tokens            map[string]sessionToken // token -> session with TTL
+	invites           map[string]*LobbyRoom
+	nextInviteSweep   int64
 	rooms             map[string]*LobbyRoom
 	trialStarts       map[string]bool
 	processedReceipts map[string]bool
@@ -266,6 +271,7 @@ func NewService(cfg Config) (*Service, error) {
 		httpClient:        &http.Client{Timeout: 6 * time.Second},
 		users:             make(map[string]*UserProfile),
 		tokens:            make(map[string]sessionToken),
+		invites:           make(map[string]*LobbyRoom),
 		rooms:             make(map[string]*LobbyRoom),
 		trialStarts:       make(map[string]bool),
 		processedReceipts: make(map[string]bool),
@@ -406,6 +412,9 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/workshop/save", s.handleWorkshopSave)
 	mux.HandleFunc("/api/v1/workshop/play", s.handleWorkshopPlay)
 	mux.HandleFunc("/api/v1/workshop/like", s.handleWorkshopLike)
+	mux.HandleFunc("/api/v1/rooms/lookup", s.handleRoomQuery)
+	mux.HandleFunc("/api/v1/rooms/status", s.handleRoomQuery)
+	mux.HandleFunc("/api/v1/tutorial/complete", s.handleTutorial)
 	mux.HandleFunc("/api/v1/rooms/create", s.handleRoomCreate)
 	mux.HandleFunc("/api/v1/rooms/list", s.handleRoomList)
 	mux.HandleFunc("/api/v1/rooms/join", s.handleRoomJoin)
@@ -428,6 +437,10 @@ func (s *Service) Handler() http.Handler {
 				s.mu.Unlock()
 				if ok {
 					allowed = s.limits.Take("user/"+user.UserID, now, 10, 40, 0)
+					switch r.URL.Path {
+					case "/api/v1/rooms/lookup", "/api/v1/rooms/join", "/api/v1/rooms/create":
+						allowed = allowed && s.limits.Take("code-ip/"+ip, now, 4, 24, 0) && s.limits.Take("code-user/"+user.UserID, now, 1, 10, 0)
+					}
 				}
 			}
 			if !allowed {
@@ -2044,6 +2057,7 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		FriendRoom        bool   `json:"friend_room"`
 		Mode              string `json:"mode"`
 		MapID             string `json:"map_id"`
 		Affix             string `json:"affix"`
@@ -2157,6 +2171,16 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		Members:           []RoomMember{s.buildRoomMemberLocked(u, 1, nowUnix)},
 	}
 	s.recomputeRoomSharedPerksLocked(rm)
+	if req.FriendRoom {
+		if !(rm.Mode == "classic_pvp" && (rm.MapID == "spring_town_01" || rm.MapID == "pig" || rm.MapID == "desert") || rm.Mode == "coop_expedition" && rm.MapID == "exploration") {
+			friendError(w, 400, "invalid friend map")
+			return
+		}
+		if !s.assignInviteLocked(rm, nowUnix) {
+			friendError(w, 503, "no code available")
+			return
+		}
+	}
 	s.rooms[roomID] = rm
 
 	writeJSON(w, http.StatusOK, struct {
@@ -2183,7 +2207,7 @@ func (s *Service) handleRoomList(w http.ResponseWriter, _ *http.Request) {
 	defer s.mu.Unlock()
 	list := make([]LobbyRoom, 0, len(s.rooms))
 	for _, rm := range s.rooms {
-		if rm.Status == "waiting" {
+		if rm.Status == "waiting" && rm.RoomCode == "" {
 			list = append(list, *rm)
 		}
 	}
@@ -2210,7 +2234,8 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		RoomID string `json:"room_id"`
+		RoomCode string `json:"room_code"`
+		RoomID   string `json:"room_id"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
 
@@ -2224,8 +2249,11 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 		}{OK: false, Message: "unauthorized"})
 		return
 	}
-	rm, exists := s.rooms[req.RoomID]
-	if !exists || rm.Status != "waiting" {
+	rm := s.rooms[req.RoomID]
+	if req.RoomCode != "" {
+		rm = s.invites[req.RoomCode]
+	}
+	if rm == nil || rm.RoomCode != req.RoomCode || (req.RoomID != "" && rm.RoomID != req.RoomID) || !rm.joinable() {
 		writeJSON(w, http.StatusNotFound, struct {
 			OK      bool   `json:"ok"`
 			Message string `json:"message"`
@@ -2253,6 +2281,9 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 		team = 1
 	}
 	rm.Members = append(rm.Members, s.buildRoomMemberLocked(u, team, time.Now().Unix()))
+	if rm.RoomCode != "" {
+		rm.Members[len(rm.Members)-1].Ready = false
+	}
 	s.recomputeRoomSharedPerksLocked(rm)
 
 	writeJSON(w, http.StatusOK, struct {
@@ -2262,6 +2293,10 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRoomReady(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		friendError(w, 405, "post required")
+		return
+	}
 	var req struct {
 		RoomID string `json:"room_id"`
 		Ready  bool   `json:"ready"`
@@ -2286,25 +2321,12 @@ func (s *Service) handleRoomReady(w http.ResponseWriter, r *http.Request) {
 		}{OK: false, Message: "room not found"})
 		return
 	}
-	isMember := false
-	for _, m := range rm.Members {
-		if m.UserID == u.UserID {
-			isMember = true
-			break
-		}
-	}
-	if !isMember {
-		writeJSON(w, http.StatusForbidden, struct {
-			OK      bool   `json:"ok"`
-			Message string `json:"message"`
-		}{OK: false, Message: "only room members can cast celebration fireworks"})
+	if !rm.hasMember(u.UserID) {
+		friendError(w, 403, "member required")
 		return
 	}
-	if rm.FireworkCount >= maxFireworksPerRoom {
-		writeJSON(w, http.StatusTooManyRequests, struct {
-			OK      bool   `json:"ok"`
-			Message string `json:"message"`
-		}{OK: false, Message: "room celebration firework limit reached"})
+	if !rm.joinable() || (rm.RoomCode != "" && rm.HostUserID == u.UserID && !req.Ready) {
+		friendError(w, 409, "cannot change ready state")
 		return
 	}
 	for i := range rm.Members {
@@ -2319,6 +2341,10 @@ func (s *Service) handleRoomReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRoomLeave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		friendError(w, 405, "post required")
+		return
+	}
 	var req struct {
 		RoomID string `json:"room_id"`
 	}
@@ -2341,6 +2367,14 @@ func (s *Service) handleRoomLeave(w http.ResponseWriter, r *http.Request) {
 		}{OK: true})
 		return
 	}
+	if !rm.hasMember(u.UserID) {
+		friendError(w, 403, "member required")
+		return
+	}
+	if rm.Status == "starting" || rm.Status == "in_battle" {
+		friendError(w, 409, "room already started")
+		return
+	}
 	kept := rm.Members[:0]
 	for _, m := range rm.Members {
 		if m.UserID != u.UserID {
@@ -2348,9 +2382,15 @@ func (s *Service) handleRoomLeave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rm.Members = kept
-	if len(rm.Members) == 0 {
+	if len(rm.Members) == 0 || (rm.RoomCode != "" && rm.HostUserID == u.UserID) {
+		s.removeInviteLocked(rm)
 		delete(s.rooms, req.RoomID)
 	} else {
+		if rm.Mode != "coop_expedition" {
+			for i := range rm.Members {
+				rm.Members[i].TeamID = 1 + i%2
+			}
+		}
 		if rm.HostUserID == u.UserID {
 			rm.HostUserID = rm.Members[0].UserID
 		}
@@ -2412,6 +2452,20 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "message": "room is no longer waiting"})
 		return
+	}
+	if rm.RoomCode != "" {
+		if !rm.joinable() || len(rm.Members) < 2 {
+			s.mu.Unlock()
+			friendError(w, 409, "need a live invitation and two players")
+			return
+		}
+		for _, m := range rm.Members {
+			if !m.Ready {
+				s.mu.Unlock()
+				friendError(w, 409, "not ready")
+				return
+			}
+		}
 	}
 	trials, reserved := s.reserveTrialsLocked(rm.Members)
 	if !reserved {
@@ -2505,6 +2559,7 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if rm.Status == "starting" {
 		rm.Status = "in_battle"
+		s.removeInviteLocked(rm)
 	}
 	s.consumeTrialsLocked(trials)
 	// Deduct Golden Duel Scroll ONLY after battle room creation succeeds (zero loss if room aborts).
