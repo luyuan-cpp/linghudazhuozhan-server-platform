@@ -31,6 +31,7 @@ func TestLiveParty(t *testing.T) {
 	defer srv.Close()
 	stopped := make(chan error, 1)
 	go func() { stopped <- srv.Serve(listener) }()
+	four := os.Getenv("LH_PARTY_FOUR") == "1"
 	observed := false
 	for {
 		select {
@@ -40,6 +41,9 @@ func TestLiveParty(t *testing.T) {
 		}
 		s.mu.Lock()
 		for _, room := range s.rooms {
+			if four && (!room.TwoVsTwo || !room.validTeams() || room.Status != "finished") {
+				continue
+			}
 			observed = observed || (len(room.Members) >= 2 && room.RoomCode != "" && s.settledRooms[room.RoomID])
 		}
 		s.mu.Unlock()
