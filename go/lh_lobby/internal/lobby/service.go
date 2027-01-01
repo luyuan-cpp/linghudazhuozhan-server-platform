@@ -106,6 +106,8 @@ type RoomMember struct {
 }
 
 type LobbyRoom struct {
+	TwoVsTwo          bool         `json:"two_vs_two,omitempty"`
+	TeamRevision      int          `json:"team_revision,omitempty"`
 	RoomCode          string       `json:"room_code,omitempty"`
 	InviteExpiresAt   int64        `json:"invite_expires_at,omitempty"`
 	RoomID            string       `json:"room_id"`
@@ -419,6 +421,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/rooms/list", s.handleRoomList)
 	mux.HandleFunc("/api/v1/rooms/join", s.handleRoomJoin)
 	mux.HandleFunc("/api/v1/rooms/ready", s.handleRoomReady)
+	mux.HandleFunc("/api/v1/rooms/partner", s.handleRoomPartner)
 	mux.HandleFunc("/api/v1/rooms/leave", s.handleRoomLeave)
 	mux.HandleFunc("/api/v1/rooms/firework", s.handleRoomFirework)
 	mux.HandleFunc("/api/v1/rooms/start", s.handleRoomStart)
@@ -2057,6 +2060,7 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		TwoVsTwo          bool   `json:"two_vs_two"`
 		FriendRoom        bool   `json:"friend_room"`
 		Mode              string `json:"mode"`
 		MapID             string `json:"map_id"`
@@ -2154,9 +2158,14 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.TwoVsTwo && (!req.FriendRoom || req.Mode != "classic_pvp") {
+		friendError(w, 400, "2v2 requires a classic friend room")
+		return
+	}
 	botDiff := normalizeBotDifficulty(req.BotDifficulty)
 	roomID := "lhroom_" + randHex(4)
 	rm := &LobbyRoom{
+		TwoVsTwo:          req.TwoVsTwo,
 		RoomID:            roomID,
 		HostUserID:        u.UserID,
 		Mode:              req.Mode,
@@ -2283,6 +2292,7 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 	rm.Members = append(rm.Members, s.buildRoomMemberLocked(u, team, time.Now().Unix()))
 	if rm.RoomCode != "" {
 		rm.Members[len(rm.Members)-1].Ready = false
+		rm.resetSquadReady()
 	}
 	s.recomputeRoomSharedPerksLocked(rm)
 
@@ -2300,6 +2310,7 @@ func (s *Service) handleRoomReady(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RoomID string `json:"room_id"`
 		Ready  bool   `json:"ready"`
+		TeamRevision int `json:"team_revision"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
 
@@ -2323,6 +2334,10 @@ func (s *Service) handleRoomReady(w http.ResponseWriter, r *http.Request) {
 	}
 	if !rm.hasMember(u.UserID) {
 		friendError(w, 403, "member required")
+		return
+	}
+	if rm.TwoVsTwo && (len(rm.Members) != 4 || req.TeamRevision != rm.TeamRevision) {
+		friendError(w, 409, "check the new teams first")
 		return
 	}
 	if !rm.joinable() || (rm.RoomCode != "" && rm.HostUserID == u.UserID && !req.Ready) {
@@ -2391,6 +2406,7 @@ func (s *Service) handleRoomLeave(w http.ResponseWriter, r *http.Request) {
 				rm.Members[i].TeamID = 1 + i%2
 			}
 		}
+		rm.resetSquadReady()
 		if rm.HostUserID == u.UserID {
 			rm.HostUserID = rm.Members[0].UserID
 		}
@@ -2454,6 +2470,11 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rm.RoomCode != "" {
+		if rm.TwoVsTwo && !rm.validTeams() {
+			s.mu.Unlock()
+			friendError(w, 409, "need two teams of two")
+			return
+		}
 		if !rm.joinable() || len(rm.Members) < 2 {
 			s.mu.Unlock()
 			friendError(w, 409, "need a live invitation and two players")
@@ -2509,6 +2530,15 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 			SwornPartnerID: m.SwornPartnerID,
 			TeamID:         m.TeamID,
 		})
+	}
+	// Spawn order is A1, B1, A2, B2. Keep lobby seats stable for the UI.
+	if rm.TwoVsTwo {
+		for i := 1; i < len(players); i++ {
+			if players[i].TeamID == 1 {
+				players[2], players[i] = players[i], players[2]
+				break
+			}
+		}
 	}
 	createPayload := battleCreateReq{
 		RoomID:            rm.RoomID,

@@ -44,6 +44,46 @@ func TestInviteLifecycle(t *testing.T) {
 	host := login("host")["token"].(string)
 	guest := login("guest")["token"].(string)
 	outsider := login("outsider")["token"].(string)
+	t.Run("strict teams", func(t *testing.T) {
+		post(host, "rooms/create", data{"two_vs_two": true}, 400)
+		post(host, "rooms/create", data{"two_vs_two": true, "friend_room": true, "mode": "coop_expedition", "map_id": "exploration"}, 400)
+		rm := post(host, "rooms/create", data{"two_vs_two": true, "friend_room": true}, 200)["room"].(data)
+		invite := data{"room_code": rm["room_code"]}
+		id := data{"room_id": rm["room_id"]}
+		fourth := login("fourth")["token"].(string)
+		post(guest, "rooms/join", invite, 200)
+		post(host, "rooms/start", id, 409)
+		post(guest, "rooms/ready", id, 409)
+		post(outsider, "rooms/join", invite, 200)
+		room := post(fourth, "rooms/join", invite, 200)["room"].(data)
+		rev := room["team_revision"]
+		ready := data{"room_id": id["room_id"], "ready": true, "team_revision": rev}
+		post(guest, "rooms/ready", ready, 200)
+		selectGuest := data{"room_id": id["room_id"], "team_revision": rev, "partner_id": "unknown"}
+		post(host, "rooms/partner", selectGuest, 400)
+		selectGuest["partner_id"] = room["members"].([]any)[1].(data)["user_id"]
+		post(guest, "rooms/partner", selectGuest, 403)
+		room = post(host, "rooms/partner", selectGuest, 200)["room"].(data)
+		for i, entry := range room["members"].([]any) {
+			m := entry.(data)
+			if m["team_id"] != float64(i/2+1) || m["ready"] != (i == 0) {
+				t.Fatal("incorrect partners or stale readiness")
+			}
+		}
+		post(guest, "rooms/ready", ready, 409)
+		ready["team_revision"] = room["team_revision"]
+		post(guest, "rooms/ready", ready, 200)
+		post(fourth, "rooms/leave", id, 200)
+		post(host, "rooms/start", id, 409)
+		room = post(fourth, "rooms/join", invite, 200)["room"].(data)
+		post(guest, "rooms/ready", ready, 409)
+		ready["team_revision"] = room["team_revision"]
+		for _, tok := range []string{guest, outsider, fourth} {
+			post(tok, "rooms/ready", ready, 200)
+		}
+		post(host, "rooms/start", id, 200)
+		post(host, "rooms/partner", selectGuest, 409)
+	})
 	create := func() data { return post(host, "rooms/create", data{"friend_room": true}, 200)["room"].(data) }
 	rm := create()
 	code := rm["room_code"].(string)
