@@ -7,14 +7,15 @@ import (
 )
 
 type PersistedState struct {
-	VerifiedAccounts  bool                    `json:"verified_accounts,omitempty"`
-	Users             []UserProfile           `json:"users"`
-	ProcessedReceipts []string                `json:"processed_receipts"`
-	SettledRooms      []string                `json:"settled_rooms"`
-	CupMatches        []CupMatch              `json:"cup_matches"`
-	CupPredictions    []CupPrediction         `json:"cup_predictions"`
-	ChampionShowcase  []ChampionShowcaseEntry `json:"champion_showcase"`
-	Puzzles           []WorkshopPuzzle        `json:"puzzles"`
+	Challenges        map[string]savedChallenge `json:"challenges,omitempty"`
+	VerifiedAccounts  bool                      `json:"verified_accounts,omitempty"`
+	Users             []UserProfile             `json:"users"`
+	ProcessedReceipts []string                  `json:"processed_receipts"`
+	SettledRooms      []string                  `json:"settled_rooms"`
+	CupMatches        []CupMatch                `json:"cup_matches"`
+	CupPredictions    []CupPrediction           `json:"cup_predictions"`
+	ChampionShowcase  []ChampionShowcaseEntry   `json:"champion_showcase"`
+	Puzzles           []WorkshopPuzzle          `json:"puzzles"`
 }
 
 func loadStateFile(path string) (PersistedState, error) {

@@ -35,21 +35,29 @@ func (s *Service) removeInviteLocked(rm *LobbyRoom) {
 // The short code only admits guests to the waiting room. It is never a battle ticket.
 func (s *Service) assignInviteLocked(rm *LobbyRoom, now int64) bool {
 	s.sweepPartiesLocked(now)
+	code := s.newCodeLocked()
+	if code == "" {
+		return false
+	}
+	rm.RoomCode = code
+	rm.InviteExpiresAt = now + 900
+	s.invites[code] = rm
+	return true
+}
+
+// Temporary invitations and saved challenges share one unambiguous keypad.
+func (s *Service) newCodeLocked() string {
 	for i := 0; i < 32; i++ {
 		n, err := rand.Int(rand.Reader, big.NewInt(900000))
 		if err != nil {
-			return false
+			return ""
 		}
 		code := strconv.Itoa(100000 + int(n.Int64()))
-		if s.invites[code] != nil {
-			continue
+		if _, reserved := s.challenges[code]; !reserved && s.invites[code] == nil {
+			return code
 		}
-		rm.RoomCode = code
-		rm.InviteExpiresAt = now + 900
-		s.invites[code] = rm
-		return true
 	}
-	return false
+	return ""
 }
 
 func (s *Service) handleRoomQuery(w http.ResponseWriter, r *http.Request) {
@@ -73,14 +81,18 @@ func (s *Service) handleRoomQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/rooms/lookup" {
+		if c, ok := s.challengeLocked(req.RoomCode); ok {
+			writeJSON(w, 200, map[string]any{"ok": true, "challenge": c})
+			return
+		}
 		rm := s.invites[req.RoomCode]
 		if rm == nil || !rm.joinable() {
 			friendError(w, 404, "invitation unavailable")
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "room": map[string]any{
-			"two_vs_two": rm.TwoVsTwo,
-			"room_id":    rm.RoomID, "room_code": rm.RoomCode, "map_id": rm.MapID, "mode": rm.Mode,
+			"two_vs_two": rm.TwoVsTwo, "practice": rm.Practice,
+			"room_id": rm.RoomID, "room_code": rm.RoomCode, "map_id": rm.MapID, "mode": rm.Mode,
 		}})
 		return
 	}

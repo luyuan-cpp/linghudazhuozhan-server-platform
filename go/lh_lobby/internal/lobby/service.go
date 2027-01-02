@@ -106,10 +106,11 @@ type RoomMember struct {
 }
 
 type LobbyRoom struct {
-	Round             int          `json:"round,omitempty"`
-	JadeWins          int          `json:"jade_wins,omitempty"`
-	RedWins           int          `json:"red_wins,omitempty"`
-	Draws             int          `json:"draws,omitempty"`
+	Practice          *Challenge `json:"practice,omitempty"`
+	Round             int        `json:"round,omitempty"`
+	JadeWins          int        `json:"jade_wins,omitempty"`
+	RedWins           int        `json:"red_wins,omitempty"`
+	Draws             int        `json:"draws,omitempty"`
 	nextRoomID        string
 	rematchUntil      int64
 	declined          bool
@@ -162,6 +163,7 @@ type battleCreatePlayer struct {
 }
 
 type battleCreateReq struct {
+	Practice          *Challenge           `json:"practice,omitempty"`
 	RoomID            string               `json:"room_id"`
 	Mode              string               `json:"mode"`
 	MapID             string               `json:"map_id"`
@@ -261,6 +263,7 @@ type Service struct {
 	cupPredictions    []CupPrediction
 	championShowcase  []ChampionShowcaseEntry
 	puzzles           map[string]*WorkshopPuzzle
+	challenges        map[string]savedChallenge
 }
 
 func NewService(cfg Config) (*Service, error) {
@@ -290,6 +293,7 @@ func NewService(cfg Config) (*Service, error) {
 		cupPredictions:    []CupPrediction{},
 		championShowcase:  defaultChampionShowcase(),
 		puzzles:           make(map[string]*WorkshopPuzzle),
+		challenges:        make(map[string]savedChallenge),
 	}
 	for _, dp := range defaultWorkshopPuzzles() {
 		cp := dp
@@ -344,6 +348,9 @@ func NewService(cfg Config) (*Service, error) {
 	if len(st.ChampionShowcase) > 0 {
 		s.championShowcase = st.ChampionShowcase
 	}
+	for k, v := range st.Challenges {
+		s.challenges[k] = v
+	}
 	for i := range st.Puzzles {
 		cp := st.Puzzles[i]
 		s.puzzles[cp.PuzzleID] = &cp
@@ -384,6 +391,7 @@ func (s *Service) persistLocked() error {
 		CupPredictions:    s.cupPredictions,
 		ChampionShowcase:  s.championShowcase,
 		Puzzles:           puzzles,
+		Challenges:        s.challenges,
 	})
 }
 
@@ -418,6 +426,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/cup/state", s.handleCupState)
 	mux.HandleFunc("/api/v1/cup/predict", s.handleCupPredict)
 	mux.HandleFunc("/api/v1/cup/showcase_register", s.handleCupShowcaseRegister)
+	mux.HandleFunc("/api/v1/workshop/challenges", s.handleChallenges)
 	mux.HandleFunc("/api/v1/workshop/list", s.handleWorkshopList)
 	mux.HandleFunc("/api/v1/workshop/save", s.handleWorkshopSave)
 	mux.HandleFunc("/api/v1/workshop/play", s.handleWorkshopPlay)
@@ -450,7 +459,7 @@ func (s *Service) Handler() http.Handler {
 				if ok {
 					allowed = s.limits.Take("user/"+user.UserID, now, 10, 40, 0)
 					switch r.URL.Path {
-					case "/api/v1/rooms/lookup", "/api/v1/rooms/join", "/api/v1/rooms/create":
+					case "/api/v1/workshop/challenges", "/api/v1/workshop/play", "/api/v1/rooms/lookup", "/api/v1/rooms/join", "/api/v1/rooms/create":
 						allowed = allowed && s.limits.Take("code-ip/"+ip, now, 4, 24, 0) && s.limits.Take("code-user/"+user.UserID, now, 1, 10, 0)
 					}
 				}
@@ -2071,6 +2080,7 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		TwoVsTwo          bool   `json:"two_vs_two"`
 		FriendRoom        bool   `json:"friend_room"`
+		ChallengeCode     string `json:"challenge_code"`
 		Mode              string `json:"mode"`
 		MapID             string `json:"map_id"`
 		Affix             string `json:"affix"`
@@ -2093,6 +2103,20 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowUnix := time.Now().Unix()
+	var practice *Challenge
+	if req.ChallengeCode != "" {
+		c, ok := s.challengeLocked(req.ChallengeCode)
+		if !ok || c.PuzzleID != "" {
+			friendError(w, 404, "template unavailable")
+			return
+		}
+		if req.TwoVsTwo || req.UseGoldenScroll || req.SecondaryAffix != "" || req.ExpeditionChapter != "" || req.PublicDuelTitle != "" {
+			friendError(w, 400, "incompatible challenge options")
+			return
+		}
+		req.Mode, req.MapID, req.BotDifficulty, req.Affix = "classic_pvp", "spring_town_01", c.Difficulty, c.Affix
+		practice = &c
+	}
 	if req.Mode == "" {
 		req.Mode = "classic_pvp"
 	}
@@ -2173,7 +2197,11 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	botDiff := normalizeBotDifficulty(req.BotDifficulty)
 	roomID := "lhroom_" + randHex(4)
+	if practice != nil {
+		roomID = "lhpractice_" + randHex(12)
+	}
 	rm := &LobbyRoom{
+		Practice:          practice,
 		TwoVsTwo:          req.TwoVsTwo,
 		RoomID:            roomID,
 		HostUserID:        u.UserID,
@@ -2195,7 +2223,7 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// A rematch never consumes a second scroll or extends a time-limited room perk.
-		if rm.Mode == "classic_pvp" && !rm.GoldenDuelPending && rm.SecondaryAffix == "" {
+		if practice == nil && rm.Mode == "classic_pvp" && !rm.GoldenDuelPending && rm.SecondaryAffix == "" {
 			rm.Round = 1
 		}
 		if !s.assignInviteLocked(rm, nowUnix) {
@@ -2229,7 +2257,7 @@ func (s *Service) handleRoomList(w http.ResponseWriter, _ *http.Request) {
 	defer s.mu.Unlock()
 	list := make([]LobbyRoom, 0, len(s.rooms))
 	for _, rm := range s.rooms {
-		if rm.Status == "waiting" && !rm.private() {
+		if rm.Status == "waiting" && !rm.private() && rm.Practice == nil {
 			list = append(list, *rm)
 		}
 	}
@@ -2275,7 +2303,7 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 	if req.RoomCode != "" {
 		rm = s.invites[req.RoomCode]
 	}
-	if rm == nil || rm.Round > 1 || rm.RoomCode != req.RoomCode || (req.RoomID != "" && rm.RoomID != req.RoomID) || !rm.joinable() {
+	if rm == nil || rm.Round > 1 || (rm.Practice != nil && rm.RoomCode == "") || rm.RoomCode != req.RoomCode || (req.RoomID != "" && rm.RoomID != req.RoomID) || !rm.joinable() {
 		writeJSON(w, http.StatusNotFound, struct {
 			OK      bool   `json:"ok"`
 			Message string `json:"message"`
@@ -2291,7 +2319,7 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if len(rm.Members) >= 4 {
+	if len(rm.Members) >= 4 || (rm.Practice != nil && len(rm.Members) >= 2) {
 		writeJSON(w, http.StatusConflict, struct {
 			OK      bool   `json:"ok"`
 			Message string `json:"message"`
@@ -2299,7 +2327,7 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	team := (len(rm.Members) % 2) + 1
-	if rm.Mode == "coop_expedition" {
+	if rm.Mode == "coop_expedition" || rm.Practice != nil {
 		team = 1
 	}
 	rm.Members = append(rm.Members, s.buildRoomMemberLocked(u, team, time.Now().Unix()))
@@ -2321,9 +2349,9 @@ func (s *Service) handleRoomReady(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		RoomID string `json:"room_id"`
-		Ready  bool   `json:"ready"`
-		TeamRevision int `json:"team_revision"`
+		RoomID       string `json:"room_id"`
+		Ready        bool   `json:"ready"`
+		TeamRevision int    `json:"team_revision"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
 
@@ -2429,7 +2457,7 @@ func (s *Service) handleRoomLeave(w http.ResponseWriter, r *http.Request) {
 		s.removeInviteLocked(rm)
 		delete(s.rooms, req.RoomID)
 	} else {
-		if rm.Mode != "coop_expedition" {
+		if rm.Mode != "coop_expedition" && rm.Practice == nil {
 			for i := range rm.Members {
 				rm.Members[i].TeamID = 1 + i%2
 			}
@@ -2569,6 +2597,7 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	createPayload := battleCreateReq{
+		Practice:          rm.Practice,
 		RoomID:            rm.RoomID,
 		Mode:              rm.Mode,
 		MapID:             rm.MapID,
@@ -2788,7 +2817,7 @@ func (s *Service) handleSettlement(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		// Workshop puzzle rooms are 0-economy pure intellect challenges (zero inflation).
-		if payload.Mode == "workshop_puzzle" {
+		if payload.Mode == "workshop_puzzle" || strings.HasPrefix(payload.RoomID, "lhpractice_") {
 			continue
 		}
 		u.MatchesPlayed++

@@ -648,6 +648,7 @@ func (s *Service) handleWorkshopPlay(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		PuzzleID       string `json:"puzzle_id"`
+		ChallengeCode  string `json:"challenge_code"`
 		IsAuthorVerify bool   `json:"is_author_verify"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
@@ -661,6 +662,15 @@ func (s *Service) handleWorkshopPlay(w http.ResponseWriter, r *http.Request) {
 			Message string `json:"message"`
 		}{OK: false, Message: "unauthorized"})
 		return
+	}
+	if req.ChallengeCode != "" {
+		c, valid := s.challengeLocked(req.ChallengeCode)
+		if !valid || c.PuzzleID == "" || req.IsAuthorVerify {
+			s.mu.Unlock()
+			friendError(w, 404, "challenge unavailable")
+			return
+		}
+		req.PuzzleID = c.PuzzleID
 	}
 	p, exists := s.puzzles[req.PuzzleID]
 	if !exists {
@@ -853,7 +863,7 @@ func (s *Service) applyPuzzleSettlementLocked(payload SettlementPayload) {
 		return
 	}
 	p, exists := s.puzzles[payload.PuzzleID]
-	if !exists {
+	if !exists || p.SpecRevision != payload.PuzzleSpecRev {
 		return
 	}
 	for _, ps := range payload.Players {
