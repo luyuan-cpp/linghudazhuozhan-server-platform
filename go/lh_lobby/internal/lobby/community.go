@@ -523,6 +523,7 @@ func (s *Service) handleWorkshopSave(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		PuzzleID    string      `json:"puzzle_id"`
+		Revision    *int        `json:"spec_revision"`
 		Title       string      `json:"title"`
 		Hint        string      `json:"hint"`
 		TileTheme   string      `json:"tile_theme"`
@@ -570,7 +571,13 @@ func (s *Service) handleWorkshopSave(w http.ResponseWriter, r *http.Request) {
 		}{OK: false, Message: "invalid crate/wall count"})
 		return
 	}
+	used := map[GridCoord]bool{{X: 1, Y: 1}: true}
 	for _, c := range append(append([]GridCoord(nil), req.Crates...), req.Walls...) {
+		if used[c] {
+			friendError(w, 400, "overlap or reserved spawn")
+			return
+		}
+		used[c] = true
 		if c.X < 1 || c.X >= 14 || c.Y < 1 || c.Y >= 12 {
 			writeJSON(w, http.StatusBadRequest, struct {
 				OK      bool   `json:"ok"`
@@ -580,11 +587,15 @@ func (s *Service) handleWorkshopSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	limit := req.BubbleLimit
-	if limit < 1 || limit > 20 {
+	if limit < 0 || limit > 20 || (req.Revision != nil && limit == 0) {
+		friendError(w, 400, "invalid bubble limit")
+		return
+	}
+	if limit == 0 {
 		limit = 6
 	}
 
-	var p *WorkshopPuzzle
+	var p, previous *WorkshopPuzzle
 	if req.PuzzleID != "" {
 		existing, exists := s.puzzles[req.PuzzleID]
 		if !exists || existing.AuthorUserID != u.UserID {
@@ -594,7 +605,15 @@ func (s *Service) handleWorkshopSave(w http.ResponseWriter, r *http.Request) {
 			}{OK: false, Message: "puzzle not found or not author"})
 			return
 		}
-		p = existing
+		if req.Revision != nil && *req.Revision != existing.SpecRevision {
+			friendError(w, 409, "puzzle changed")
+			return
+		}
+		previous = existing
+		next := *existing
+		p = &next
+		p.Plays, p.Clears, p.Likes = 0, 0, 0
+		p.ClearedBy, p.LikedBy = []string{}, []string{}
 		p.SpecRevision++
 		// Self-verification invariant: any edit resets published puzzle back to draft!
 		p.Status = "draft"
@@ -622,15 +641,23 @@ func (s *Service) handleWorkshopSave(w http.ResponseWriter, r *http.Request) {
 			ClearedBy:    []string{},
 			LikedBy:      []string{},
 		}
-		s.puzzles[pid] = p
 	}
 	p.Title = title
 	p.Hint = strings.TrimSpace(req.Hint)
 	p.TileTheme = req.TileTheme
 	p.BubbleLimit = limit
 	p.Crates = append([]GridCoord(nil), req.Crates...)
-	p.Walls = append([]GridCoord(nil), req.Walls...)
-	_ = s.persistLocked()
+	p.Walls = append([]GridCoord{}, req.Walls...)
+	s.puzzles[p.PuzzleID] = p
+	if s.persistLocked() != nil {
+		if previous != nil {
+			s.puzzles[p.PuzzleID] = previous
+		} else {
+			delete(s.puzzles, p.PuzzleID)
+		}
+		friendError(w, 503, "draft not saved")
+		return
+	}
 
 	writeJSON(w, http.StatusOK, struct {
 		OK     bool           `json:"ok"`
@@ -649,6 +676,7 @@ func (s *Service) handleWorkshopPlay(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		PuzzleID       string `json:"puzzle_id"`
 		ChallengeCode  string `json:"challenge_code"`
+		Revision       *int   `json:"spec_revision"`
 		IsAuthorVerify bool   `json:"is_author_verify"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
@@ -679,6 +707,11 @@ func (s *Service) handleWorkshopPlay(w http.ResponseWriter, r *http.Request) {
 			OK      bool   `json:"ok"`
 			Message string `json:"message"`
 		}{OK: false, Message: "puzzle not found"})
+		return
+	}
+	if req.Revision != nil && *req.Revision != p.SpecRevision {
+		s.mu.Unlock()
+		friendError(w, 409, "puzzle changed")
 		return
 	}
 	if req.IsAuthorVerify {
@@ -770,6 +803,11 @@ func (s *Service) handleWorkshopPlay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	if s.puzzles[p.PuzzleID] != p {
+		s.mu.Unlock()
+		friendError(w, 409, "puzzle changed while starting")
+		return
+	}
 	s.consumeTrialsLocked(trials)
 	p.Plays++
 	_ = s.persistLocked()
@@ -859,7 +897,7 @@ func (s *Service) handleWorkshopLike(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) applyPuzzleSettlementLocked(payload SettlementPayload) {
-	if payload.PuzzleID == "" {
+	if payload.Mode != "workshop_puzzle" || payload.PuzzleID == "" {
 		return
 	}
 	p, exists := s.puzzles[payload.PuzzleID]

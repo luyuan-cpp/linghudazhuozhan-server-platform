@@ -207,3 +207,55 @@ func (s *Service) handleChallenges(w http.ResponseWriter, r *http.Request) {
 		friendError(w, 400, "unknown action")
 	}
 }
+
+// The editor never needs other authors' private data or a global feed.
+// Use the same revision-bound codes as the public challenge catalog.
+func (s *Service) handleMyPuzzles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		friendError(w, 405, "POST required")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.authUserLocked(r)
+	if !ok {
+		friendError(w, 401, "unauthorized")
+		return
+	}
+	type entry struct {
+		WorkshopPuzzle
+		Code string `json:"challenge_code"`
+	}
+	items := make([]entry, 0, 10)
+	published := false
+	for _, p := range s.puzzles {
+		if p.AuthorUserID != u.UserID {
+			continue
+		}
+		v := *p
+		v.ClearedBy, v.LikedBy = nil, nil
+		items = append(items, entry{WorkshopPuzzle: v})
+		if p.Status == "published" {
+			published = true
+		}
+	}
+	if published {
+		if _, ok = s.challengeMenuLocked(u.UserID); !ok {
+			friendError(w, 503, "codes unavailable")
+			return
+		}
+		codes := map[string]string{}
+		for code, job := range s.challenges {
+			if job.Rules.PuzzleID != "" {
+				if c, valid := s.challengeLocked(code); valid {
+					codes[c.PuzzleID] = code
+				}
+			}
+		}
+		for i := range items {
+			items[i].Code = codes[items[i].PuzzleID]
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].PuzzleID < items[j].PuzzleID })
+	writeJSON(w, 200, map[string]any{"ok": true, "puzzles": items})
+}

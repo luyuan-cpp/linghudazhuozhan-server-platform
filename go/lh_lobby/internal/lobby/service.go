@@ -427,6 +427,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/cup/predict", s.handleCupPredict)
 	mux.HandleFunc("/api/v1/cup/showcase_register", s.handleCupShowcaseRegister)
 	mux.HandleFunc("/api/v1/workshop/challenges", s.handleChallenges)
+	mux.HandleFunc("/api/v1/workshop/mine", s.handleMyPuzzles)
 	mux.HandleFunc("/api/v1/workshop/list", s.handleWorkshopList)
 	mux.HandleFunc("/api/v1/workshop/save", s.handleWorkshopSave)
 	mux.HandleFunc("/api/v1/workshop/play", s.handleWorkshopPlay)
@@ -459,6 +460,8 @@ func (s *Service) Handler() http.Handler {
 				if ok {
 					allowed = s.limits.Take("user/"+user.UserID, now, 10, 40, 0)
 					switch r.URL.Path {
+					case "/api/v1/workshop/mine", "/api/v1/workshop/save":
+						allowed = allowed && s.limits.Take("editor/"+user.UserID, now, 3, 15, 0)
 					case "/api/v1/workshop/challenges", "/api/v1/workshop/play", "/api/v1/rooms/lookup", "/api/v1/rooms/join", "/api/v1/rooms/create":
 						allowed = allowed && s.limits.Take("code-ip/"+ip, now, 4, 24, 0) && s.limits.Take("code-user/"+user.UserID, now, 1, 10, 0)
 					}
@@ -2809,15 +2812,34 @@ func (s *Service) handleSettlement(w http.ResponseWriter, r *http.Request) {
 		rm.Status = "finished"
 		rm.recordRound(payload.WinnerTeam, time.Now().Unix())
 	}
-	s.applyPuzzleSettlementLocked(payload)
+	if payload.Mode == "workshop_puzzle" {
+		// Publish only a signed clear of the current author revision. Persist
+		// settlement idempotency and publication together, or allow retry.
+		p := s.puzzles[payload.PuzzleID]
+		var before WorkshopPuzzle
+		if p != nil {
+			before = *p
+		}
+		s.applyPuzzleSettlementLocked(payload)
+		if s.persistLocked() != nil {
+			delete(s.settledRooms, payload.RoomID)
+			if p != nil {
+				*p = before
+			}
+			friendError(w, 503, "settlement not saved")
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true, "idempotent": false})
+		return
+	}
 	now := time.Now()
 	for _, ps := range payload.Players {
 		u, ok := s.users[ps.UserID]
 		if !ok {
 			continue
 		}
-		// Workshop puzzle rooms are 0-economy pure intellect challenges (zero inflation).
-		if payload.Mode == "workshop_puzzle" || strings.HasPrefix(payload.RoomID, "lhpractice_") {
+		// Practice matches also grant no progression.
+		if strings.HasPrefix(payload.RoomID, "lhpractice_") {
 			continue
 		}
 		u.MatchesPlayed++
