@@ -32,7 +32,7 @@ func TestLiveParty(t *testing.T) {
 	stopped := make(chan error, 1)
 	go func() { stopped <- srv.Serve(listener) }()
 	four := os.Getenv("LH_PARTY_FOUR") == "1"
-	observed := false
+	observed, rematched := false, false
 	for {
 		select {
 		case err := <-stopped:
@@ -44,12 +44,18 @@ func TestLiveParty(t *testing.T) {
 			if four && (!room.TwoVsTwo || !room.validTeams() || room.Status != "finished") {
 				continue
 			}
-			observed = observed || (len(room.Members) >= 2 && room.RoomCode != "" && s.settledRooms[room.RoomID])
+			if s.settledRooms[room.RoomID] {
+				observed = observed || (len(room.Members) >= 2 && room.RoomCode != "")
+				rematched = rematched || (room.Round == 2 && room.JadeWins == 1 && room.RedWins == 1)
+			}
 		}
 		s.mu.Unlock()
 		if _, err := os.Stat(marker); os.IsNotExist(err) {
 			break
 		}
+	}
+	if four && !rematched {
+		t.Fatal("missing signed second settlement or wrong series score")
 	}
 	if !observed {
 		t.Fatal("no settled friend match")
