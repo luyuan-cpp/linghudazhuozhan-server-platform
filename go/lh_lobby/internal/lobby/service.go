@@ -106,6 +106,14 @@ type RoomMember struct {
 }
 
 type LobbyRoom struct {
+	Round             int          `json:"round,omitempty"`
+	JadeWins          int          `json:"jade_wins,omitempty"`
+	RedWins           int          `json:"red_wins,omitempty"`
+	Draws             int          `json:"draws,omitempty"`
+	nextRoomID        string
+	rematchUntil      int64
+	declined          bool
+	rematchJoined     map[string]bool
 	TwoVsTwo          bool         `json:"two_vs_two,omitempty"`
 	TeamRevision      int          `json:"team_revision,omitempty"`
 	RoomCode          string       `json:"room_code,omitempty"`
@@ -421,6 +429,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/rooms/list", s.handleRoomList)
 	mux.HandleFunc("/api/v1/rooms/join", s.handleRoomJoin)
 	mux.HandleFunc("/api/v1/rooms/ready", s.handleRoomReady)
+	mux.HandleFunc("/api/v1/rooms/rematch", s.handleRematch)
 	mux.HandleFunc("/api/v1/rooms/partner", s.handleRoomPartner)
 	mux.HandleFunc("/api/v1/rooms/leave", s.handleRoomLeave)
 	mux.HandleFunc("/api/v1/rooms/firework", s.handleRoomFirework)
@@ -2185,6 +2194,10 @@ func (s *Service) handleRoomCreate(w http.ResponseWriter, r *http.Request) {
 			friendError(w, 400, "invalid friend map")
 			return
 		}
+		// A rematch never consumes a second scroll or extends a time-limited room perk.
+		if rm.Mode == "classic_pvp" && !rm.GoldenDuelPending && rm.SecondaryAffix == "" {
+			rm.Round = 1
+		}
 		if !s.assignInviteLocked(rm, nowUnix) {
 			friendError(w, 503, "no code available")
 			return
@@ -2216,7 +2229,7 @@ func (s *Service) handleRoomList(w http.ResponseWriter, _ *http.Request) {
 	defer s.mu.Unlock()
 	list := make([]LobbyRoom, 0, len(s.rooms))
 	for _, rm := range s.rooms {
-		if rm.Status == "waiting" && rm.RoomCode == "" {
+		if rm.Status == "waiting" && !rm.private() {
 			list = append(list, *rm)
 		}
 	}
@@ -2262,7 +2275,7 @@ func (s *Service) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 	if req.RoomCode != "" {
 		rm = s.invites[req.RoomCode]
 	}
-	if rm == nil || rm.RoomCode != req.RoomCode || (req.RoomID != "" && rm.RoomID != req.RoomID) || !rm.joinable() {
+	if rm == nil || rm.Round > 1 || rm.RoomCode != req.RoomCode || (req.RoomID != "" && rm.RoomID != req.RoomID) || !rm.joinable() {
 		writeJSON(w, http.StatusNotFound, struct {
 			OK      bool   `json:"ok"`
 			Message string `json:"message"`
@@ -2336,11 +2349,15 @@ func (s *Service) handleRoomReady(w http.ResponseWriter, r *http.Request) {
 		friendError(w, 403, "member required")
 		return
 	}
+	if rm.Round > 1 && !rm.rematchJoined[u.UserID] {
+		friendError(w, 409, "join the rematch first")
+		return
+	}
 	if rm.TwoVsTwo && (len(rm.Members) != 4 || req.TeamRevision != rm.TeamRevision) {
 		friendError(w, 409, "check the new teams first")
 		return
 	}
-	if !rm.joinable() || (rm.RoomCode != "" && rm.HostUserID == u.UserID && !req.Ready) {
+	if !rm.joinable() || (rm.private() && rm.HostUserID == u.UserID && !req.Ready) {
 		friendError(w, 409, "cannot change ready state")
 		return
 	}
@@ -2388,6 +2405,17 @@ func (s *Service) handleRoomLeave(w http.ResponseWriter, r *http.Request) {
 	}
 	if rm.Status == "starting" || rm.Status == "in_battle" {
 		friendError(w, 409, "room already started")
+		return
+	}
+	// A completed roster is immutable. Leaving a rematch cancels it for everyone.
+	if rm.Status == "finished" && rm.Round > 0 {
+		s.declineRematchLocked(rm)
+		writeJSON(w, 200, map[string]bool{"ok": true})
+		return
+	}
+	if rm.Round > 1 {
+		delete(s.rooms, rm.RoomID)
+		writeJSON(w, 200, map[string]bool{"ok": true})
 		return
 	}
 	kept := rm.Members[:0]
@@ -2469,7 +2497,7 @@ func (s *Service) handleRoomStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "message": "room is no longer waiting"})
 		return
 	}
-	if rm.RoomCode != "" {
+	if rm.private() {
 		if rm.TwoVsTwo && !rm.validTeams() {
 			s.mu.Unlock()
 			friendError(w, 409, "need two teams of two")
@@ -2750,6 +2778,7 @@ func (s *Service) handleSettlement(w http.ResponseWriter, r *http.Request) {
 	s.settledRooms[payload.RoomID] = true
 	if rm, ok := s.rooms[payload.RoomID]; ok {
 		rm.Status = "finished"
+		rm.recordRound(payload.WinnerTeam, time.Now().Unix())
 	}
 	s.applyPuzzleSettlementLocked(payload)
 	now := time.Now()

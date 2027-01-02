@@ -23,7 +23,7 @@ func (rm *LobbyRoom) hasMember(id string) bool {
 }
 
 func (rm *LobbyRoom) joinable() bool {
-	return rm.Status == "waiting" && (rm.RoomCode == "" || time.Now().Unix() < rm.InviteExpiresAt)
+	return rm.Status == "waiting" && (!rm.private() || time.Now().Unix() < rm.InviteExpiresAt)
 }
 
 func (s *Service) removeInviteLocked(rm *LobbyRoom) {
@@ -34,15 +34,7 @@ func (s *Service) removeInviteLocked(rm *LobbyRoom) {
 
 // The short code only admits guests to the waiting room. It is never a battle ticket.
 func (s *Service) assignInviteLocked(rm *LobbyRoom, now int64) bool {
-	if now >= s.nextInviteSweep {
-		for code, old := range s.invites {
-			if old.Status == "waiting" && old.InviteExpiresAt <= now {
-				delete(s.invites, code)
-				delete(s.rooms, old.RoomID)
-			}
-		}
-		s.nextInviteSweep = now + 30
-	}
+	s.sweepPartiesLocked(now)
 	for i := 0; i < 32; i++ {
 		n, err := rand.Int(rand.Reader, big.NewInt(900000))
 		if err != nil {
@@ -150,7 +142,7 @@ func (s *Service) handleRoomPartner(w http.ResponseWriter, r *http.Request) {
 		friendError(w, 403, "host required")
 		return
 	}
-	if !rm.TwoVsTwo || !rm.joinable() || !rm.validTeams() || req.TeamRevision != rm.TeamRevision {
+	if rm.Round > 1 || !rm.TwoVsTwo || !rm.joinable() || !rm.validTeams() || req.TeamRevision != rm.TeamRevision {
 		friendError(w, 409, "teams unavailable")
 		return
 	}
